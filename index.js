@@ -1131,8 +1131,8 @@ async function openChatImageModal() {
     };
     draw();
 
-    bd.querySelector('#crp-cm-close').addEventListener('click', () => { state.activePollAbort = true; bd.remove(); });
-    bd.addEventListener('click', (e) => { if (e.target === bd) { state.activePollAbort = true; bd.remove(); } });
+    bd.querySelector('#crp-cm-close').addEventListener('click', () => { bd.remove(); });
+    bd.addEventListener('click', (e) => { if (e.target === bd) { bd.remove(); } });
     bd.querySelector('#crp-cm-add').addEventListener('click', () => fileInp.click());
     fileInp.addEventListener('change', async () => {
         for (const f of Array.from(fileInp.files || [])) {
@@ -1161,7 +1161,8 @@ async function openChatImageModal() {
         genBtn.disabled = true;
         genBtn.textContent = 'Generating...';
         try {
-            setStatus('Writing prompt from the last 3 chat messages...');
+            setStatus('Writing prompt from the last 3 chat messages... (you can close this & keep chatting!)');
+            window.toastr?.info?.('Generating image in the background — keep chatting!', 'CharGram');
             const prompt = await generateImagePrompt({
                 ideaText: '',
                 expression: '',
@@ -1169,8 +1170,10 @@ async function openChatImageModal() {
                 refCount: state.selectedIds.length,
             });
             state.studioLastPrompt = prompt;
-            promptWrap.style.display = 'block';
-            promptTextEl.textContent = prompt;
+            if (document.body.contains(promptWrap)) {
+                promptWrap.style.display = 'block';
+                promptTextEl.textContent = prompt;
+            }
             const lp = document.getElementById('crp-drawer-last-prompt');
             if (lp) lp.textContent = prompt;
 
@@ -1180,17 +1183,23 @@ async function openChatImageModal() {
                 formatPreset: settings.formatPreset || 'post',
                 genMode: 'edit',
                 qualityMode: settings.qualityMode,
-                onStatus: (s) => setStatus(s),
+                onStatus: (s) => { if (document.body.contains(statusEl)) setStatus(s); },
             });
             await insertImageIntoChat(outDataUrl);
-            setStatus('Done! Image added to chat. Open "Show prompt used" above to inspect the prompt.', 'ok');
+            if (document.body.contains(statusEl)) {
+                setStatus('Done! Image added to chat. Open "Show prompt used" above to inspect the prompt.', 'ok');
+            }
             window.toastr?.success?.('Image added to chat!', 'CharGram');
         } catch (err) {
-            setStatus(String(err?.message || err), 'err');
+            const em = String(err?.message || err);
+            if (document.body.contains(statusEl)) setStatus(em, 'err');
+            window.toastr?.error?.(em, 'CharGram');
         } finally {
             state.isGenerating = false;
-            genBtn.disabled = false;
-            genBtn.textContent = 'Generate';
+            if (document.body.contains(genBtn)) {
+                genBtn.disabled = false;
+                genBtn.textContent = 'Generate';
+            }
         }
     });
 }
@@ -1719,7 +1728,6 @@ async function openInstagramApp(initialTab) {
 }
 
 function closeInstagramApp() {
-    state.activePollAbort = true;
     document.getElementById('crp-ig-backdrop')?.remove();
 }
 
@@ -2450,7 +2458,7 @@ function init() {
         registerChatHook();
     });
     obs.observe(document.body, { childList: true, subtree: true });
-    console.log('[CharGram / ComfyUI Ref Picker] Loaded v3.2.2.');
+    console.log('[CharGram / ComfyUI Ref Picker] Loaded v3.3.0.');
 }
 
 if (document.readyState === 'loading') {
