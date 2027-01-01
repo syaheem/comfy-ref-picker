@@ -49,6 +49,7 @@ const EXPRESSION_CHIPS = [
 ];
 
 const DEFAULT_SETTINGS = {
+    schemaVersion: 2,
     comfyUrl: '',
     genMode: 'edit', // 'edit' (vae connected = exact local ImageEdit match, keeps face & glasses) | 'new_scene' (no vae)
     qualityMode: 'turbo', // 'turbo' (8 steps, CFG 1.0) | 'detail' (20 steps, CFG 3.5, bypass LoRA)
@@ -121,6 +122,12 @@ function getSettings() {
         if (ctx.extensionSettings[EXT_KEY][k] === undefined) {
             ctx.extensionSettings[EXT_KEY][k] = v;
         }
+    }
+    // Migrate v2.0.0/v2.0.1 users off 'new_scene' (missing VAE) back to exact local 'edit' mode
+    if ((ctx.extensionSettings[EXT_KEY].schemaVersion || 1) < 2) {
+        ctx.extensionSettings[EXT_KEY].genMode = 'edit';
+        ctx.extensionSettings[EXT_KEY].schemaVersion = 2;
+        saveSettings();
     }
     if (!ctx.extensionSettings[EXT_KEY].comfyUrl) {
         const builtinUrl = ctx.extensionSettings?.sd?.comfy_url || '';
@@ -937,6 +944,8 @@ async function quickGenerateFromChat(statusCb = () => {}) {
             genMode: settings.genMode,
             refCount: refIds.length,
         });
+        state.studioLastPrompt = prompt;
+        statusCb(`Prompt: ${prompt.slice(0, 120)}...`, '');
         const { outDataUrl } = await executeComfyGeneration({
             refIds,
             promptText: prompt,
@@ -946,7 +955,7 @@ async function quickGenerateFromChat(statusCb = () => {}) {
             onStatus: (s) => statusCb(s, ''),
         });
         await insertImageIntoChat(outDataUrl);
-        statusCb('Done! Image added to chat.', 'ok');
+        statusCb(`Done! Prompt used: ${prompt}`, 'ok');
         window.toastr?.success?.('Image added to chat!', 'CharGram');
         return outDataUrl;
     } catch (err) {
@@ -2122,7 +2131,11 @@ function addExtensionSettingsPanel() {
                 <button type="button" class="crp-btn" id="crp-drawer-open-studio" style="width:100%;">
                     <i class="fa-solid fa-wand-magic-sparkles"></i> Open Post & Story Studio
                 </button>
-                <div class="crp-status" id="crp-drawer-status">Mode: ${settings.genMode === 'edit' ? 'In-Place Edit' : 'New Scene (Free Pose)'} · ${settings.qualityMode === 'detail' ? 'High Detail' : 'Turbo 8-step'}</div>
+                <div class="crp-status" id="crp-drawer-status">Mode: ${settings.genMode === 'edit' ? 'Face+Glasses Lock (Local Match)' : 'Loose Reference'} · ${settings.qualityMode === 'detail' ? 'High Detail' : 'Turbo 8-step'}</div>
+                <details style="margin-top:2px;">
+                    <summary style="cursor:pointer;font-size:11px;color:#a8a8a8;">Show Last Prompt Used</summary>
+                    <div id="crp-drawer-last-prompt" style="font-size:11px;color:#dcdcdc;background:#0d0d0d;padding:8px;border-radius:6px;margin-top:4px;white-space:pre-wrap;word-break:break-word;">${escHtml(state.studioLastPrompt || '(none yet — generate an image first)')}</div>
+                </details>
                 <label class="crp-row" style="font-size:12px;cursor:pointer;">
                     <input type="checkbox" id="crp-drawer-autopost" ${settings.autoPostEnabled ? 'checked' : ''} />
                     Auto-create IG Story / Post while chatting
@@ -2138,7 +2151,9 @@ function addExtensionSettingsPanel() {
 
     wrap.querySelector('#crp-drawer-quick-chat').addEventListener('click', () => {
         const st = wrap.querySelector('#crp-drawer-status');
+        const lp = wrap.querySelector('#crp-drawer-last-prompt');
         quickGenerateFromChat((msg, cls) => {
+            if (lp && state.studioLastPrompt) lp.textContent = state.studioLastPrompt;
             if (!st) return;
             st.textContent = msg;
             st.className = `crp-status ${cls || ''}`.trim();
@@ -2206,7 +2221,7 @@ function init() {
         registerChatHook();
     });
     obs.observe(document.body, { childList: true, subtree: true });
-    console.log('[CharGram / ComfyUI Ref Picker] Loaded v2.0.2.');
+    console.log('[CharGram / ComfyUI Ref Picker] Loaded v2.0.3.');
 }
 
 if (document.readyState === 'loading') {
