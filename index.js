@@ -50,7 +50,7 @@ const EXPRESSION_CHIPS = [
 
 const DEFAULT_SETTINGS = {
     comfyUrl: '',
-    genMode: 'new_scene', // 'new_scene' (keep_vision=True, free pose/bg) | 'edit' (vae pixel-locked)
+    genMode: 'edit', // 'edit' (vae connected = exact local ImageEdit match, keeps face & glasses) | 'new_scene' (no vae)
     qualityMode: 'turbo', // 'turbo' (8 steps, CFG 1.0) | 'detail' (20 steps, CFG 3.5, bypass LoRA)
     formatPreset: 'post', // 'post' | 'square' | 'story'
     steps: 8,
@@ -630,47 +630,45 @@ function getLastChatSnippet(maxMsgs = 4) {
 function getLastCharMessage() {
     const ctx = getCtx();
     if (!ctx?.chat?.length) return '';
+    // Prefer the latest non-empty AI message; if none (e.g. only user sent one), fall back to latest non-empty text message
     for (let i = ctx.chat.length - 1; i >= 0; i--) {
         const m = ctx.chat[i];
-        if (m && !m.is_user && !m.is_system && typeof m.mes === 'string' && m.mes.trim()) {
-            return m.mes.replace(/\*+/g, '').trim().slice(0, 500);
+        if (m && !m.is_user && !m.is_system && typeof m.mes === 'string') {
+            const clean = m.mes.replace(/\[Shared IG Post[^\]]*\]/gi, '').replace(/\*+/g, '').trim();
+            if (clean) return clean.slice(0, 600);
+        }
+    }
+    for (let i = ctx.chat.length - 1; i >= 0; i--) {
+        const m = ctx.chat[i];
+        if (m && !m.is_system && typeof m.mes === 'string') {
+            const clean = m.mes.replace(/\*+/g, '').trim();
+            if (clean) return clean.slice(0, 600);
         }
     }
     return '';
 }
 
-async function generateImagePrompt({ ideaText = '', expression = '', genMode = 'new_scene', refCount = 1 }) {
-    const refsTag = refCount > 1 ? '<image1> and <image2>' : '<image1>';
-    const expHint = expression ? `MANDATORY facial expression: ${expression}.` : 'Choose a clear, vivid, natural facial expression that fits the moment.';
+async function generateImagePrompt({ ideaText = '', expression = '', genMode = 'edit', refCount = 1 }) {
+    const refsTag = refCount > 1 ? 'the reference images' : 'the reference image';
+    const expHint = expression ? `Her facial expression is: ${expression}.` : 'Match her facial expression naturally to the emotion of the moment.';
 
-    const isEdit = genMode === 'edit';
-    const sys = isEdit
-        ? `You write strict imperative image-edit instructions in ENGLISH for Qwen-Image-2.1. Never mention age, ethnicity, skin tone, face shape, eye color, nose, lips, hair, or alter the glasses. Output ONLY the edit prompt.`
-        : `You write vivid, candid photographic image generation prompts in ENGLISH for Qwen-Image-2.1 with subject reference ${refsTag}. Never mention age, ethnicity, skin tone, face shape, eye color, nose, lips, hair, or alter the glasses. Output ONLY the prompt.`;
+    const sceneSource = ideaText.trim() || getLastCharMessage() || 'standing casually in a sunlit room, smiling softly at the camera';
 
-    const sceneSource = ideaText.trim() || getLastCharMessage() || 'taking a candid casual selfie at a cozy sunlit cafe with an iced drink';
+    const sys = `You write photographic image-edit prompts strictly in ENGLISH for Qwen-Image-2.1 (with reference image conditioning).
+NEVER mention age, numbers of years, "young", "teen", ethnicity, skin tone, face shape, eye color, nose, lips, hair color/style, or describe/alter her glasses. Output ONLY the final English prompt.`;
 
-    const user = isEdit
-        ? `Write a concise, imperative 4-part edit order strictly in ENGLISH for this scene:
-"${sceneSource}"
+    const user = `Convert the scene below into ONE vivid, concrete photographic prompt strictly in ENGLISH (translate if needed).
 
-Rules:
-1. Start with explicit operations: "Change her expression to ... Change her pose to ... Replace her outfit with ... Replace the background with ..."
-2. ${expHint}
-3. Describe natural situation-appropriate clothing (do NOT only swap a hijab color — rewrite the outfit, pose, lighting, and location cleanly).
-4. NEVER mention age, numbers of years, "young", "teen", "in her 20s", ethnicity, skin tone, face shape, eyes, nose, lips, hair, or describe/redesign her glasses.
-5. End with: "Preserve her exact face and glasses from ${refsTag} without altering her facial structure or glasses frame."`
-        : `Write ONE vivid candid photographic prompt strictly in ENGLISH placing the exact person from ${refsTag} into this brand-new scene:
-"${sceneSource}"
+Follow this exact style:
+"Place the woman from ${refsTag} [exact pose, action, body position, hand placement, and gaze in the scene], [expression]. She is wearing [situation-appropriate outfit]. [Detailed setting/background, camera framing (waist-up or medium shot), lighting direction, shadows]. Natural skin texture, realistic hair strands, shot on a 35mm lens with shallow depth of field and subtle film grain. Keep her face, glasses, hair, and identity identical to ${refsTag}."
 
 Rules:
-1. Start with: "A candid natural photograph of the exact person from ${refsTag}..."
-2. ${expHint} Describe exact micro-expression (mouth shape, smile, brow position, gaze direction) clearly!
-3. Describe a completely NEW pose, body angle, hand placement, camera framing (close-up / waist-up / medium selfie shot), and authentic lighting.
-4. Choose a NEW outfit that fits the moment/location naturally (don't default to copying the reference outfit or only changing the hijab).
-5. Rich real-world background details, authentic phone/35mm candid look, shallow depth of field.
-6. NEVER mention age, numbers of years, "young", "teen", "in her 20s", ethnicity, skin tone, face shape, eye color, nose, lips, hair color/style, or redesign her glasses.
-7. End with: "Keep her exact face, facial identity, and glasses identical to ${refsTag}."`;
+- ${expHint}
+- Make sure the pose, action, outfit, lighting, and background match the scene below completely (do NOT keep the old background or old outfit from the reference photo).
+- Do NOT include dialogue, quotes, markdown, or buzzwords like "8k" / "masterpiece".
+
+Scene:
+${sceneSource}`;
 
     try {
         const raw = await callLLM(sys, user, 320);
@@ -681,11 +679,9 @@ Rules:
         console.warn('[CharGram] generateImagePrompt fallback:', err);
     }
 
-    const fallbackExp = expression ? `with a ${expression}` : 'with a warm natural expression';
+    const fallbackExp = expression ? `with a ${expression}` : 'with a natural expression matching the moment';
     return stripAgeMentions(
-        isEdit
-            ? `Change her pose and expression to ${sceneSource} ${fallbackExp}. Replace her outfit and background completely to fit the moment with natural lighting. Preserve her exact face and glasses from ${refsTag} without altering her facial structure or glasses frame.`
-            : `A candid natural photograph of the exact person from ${refsTag} ${fallbackExp}, in this scene: ${sceneSource}. Authentic outfit fitting the setting, natural pose, realistic lighting, casual smartphone/35mm photography look with shallow depth of field. Keep her exact face, facial identity, and glasses identical to ${refsTag}.`
+        `Place the woman from ${refsTag} in this scene: ${sceneSource}, ${fallbackExp}. She is dressed naturally for the situation, with realistic lighting and a detailed new background, framed from the waist up. Natural skin texture, shot on a 35mm lens with shallow depth of field. Keep her face, glasses, hair, and identity identical to ${refsTag}.`
     );
 }
 
@@ -1704,8 +1700,8 @@ function renderStudioTab(main, ig, settings) {
                 </div>
             </div>
             <div class="crp-seg-2">
-                <button type="button" class="crp-seg-btn ${settings.genMode === 'new_scene' ? 'active' : ''}" id="crp-st-mode-scene" title="Best for changing pose, background, outfit & expression">New Scene (Free Pose)</button>
-                <button type="button" class="crp-seg-btn ${settings.genMode === 'edit' ? 'active' : ''}" id="crp-st-mode-edit" title="Pixel-locks the original photo framing">In-Place Edit</button>
+                <button type="button" class="crp-seg-btn ${settings.genMode === 'edit' ? 'active' : ''}" id="crp-st-mode-edit" title="Exact local ImageEdit match: keeps face & glasses identical">Face+Glasses Lock (Local Match)</button>
+                <button type="button" class="crp-seg-btn ${settings.genMode === 'new_scene' ? 'active' : ''}" id="crp-st-mode-scene" title="Looser reference without VAE latent lock">Loose Reference</button>
             </div>
             <div class="crp-seg-2">
                 <button type="button" class="crp-seg-btn ${settings.qualityMode === 'turbo' ? 'active' : ''}" id="crp-st-q-turbo">Fast Turbo (8 step)</button>
@@ -2210,7 +2206,7 @@ function init() {
         registerChatHook();
     });
     obs.observe(document.body, { childList: true, subtree: true });
-    console.log('[CharGram / ComfyUI Ref Picker] Loaded v2.0.1.');
+    console.log('[CharGram / ComfyUI Ref Picker] Loaded v2.0.2.');
 }
 
 if (document.readyState === 'loading') {
