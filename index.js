@@ -66,6 +66,7 @@ const DEFAULT_SETTINGS = {
     autoPostBehavior: 'draft', // 'draft' | 'publish_story' | 'publish_post'
     autoStatusEnabled: true,
     autoReplyComments: true,
+    useActivePreset: true, // Run LLM calls through TauriTavern's active Chat Completion preset via generateQuietPrompt first
     unetName: 'qwen-image-2.1-step90000-Q4_K_M.gguf',
     clipName: 'Qwen3VL-8B-Instruct-Q4_K_M.gguf',
     vaeName: 'qwen_image_2.1_vae_bf16.safetensors',
@@ -593,21 +594,37 @@ async function callLLM(systemPrompt, userPrompt, responseLength = 420) {
     const ctx = getCtx();
     if (!ctx) throw new Error('TauriTavern context unavailable.');
 
-    const attempts = [];
+    const settings = getSettings();
+    const usePreset = settings.useActivePreset !== false;
+    const combined = `${systemPrompt}\n\n${userPrompt}`;
+
+    const quietAttempts = [];
+    if (typeof ctx.generateQuietPrompt === 'function') {
+        // Runs through TauriTavern's full active Chat Completion preset, prompt order, character card & World Info
+        quietAttempts.push(() => ctx.generateQuietPrompt({
+            quietPrompt: combined,
+            skipWIAN: false,
+            quietToLoud: false,
+            responseLength,
+        }));
+        quietAttempts.push(() => ctx.generateQuietPrompt(combined, false, false));
+        quietAttempts.push(() => ctx.generateQuietPrompt(combined));
+    }
+
+    const rawAttempts = [];
     if (typeof ctx.generateRaw === 'function') {
-        attempts.push(() => ctx.generateRaw({
+        rawAttempts.push(() => ctx.generateRaw({
             prompt: userPrompt,
             systemPrompt,
             responseLength,
             trimNames: false,
         }));
-        attempts.push(() => ctx.generateRaw(userPrompt, undefined, false, false, systemPrompt, responseLength));
+        rawAttempts.push(() => ctx.generateRaw(userPrompt, undefined, false, false, systemPrompt, responseLength));
     }
-    if (typeof ctx.generateQuietPrompt === 'function') {
-        const combined = `${systemPrompt}\n\n${userPrompt}`;
-        attempts.push(() => ctx.generateQuietPrompt({ quietPrompt: combined, skipWIAN: true, quietToLoud: false }));
-        attempts.push(() => ctx.generateQuietPrompt(combined, false, true));
-    }
+
+    const attempts = usePreset
+        ? [...quietAttempts, ...rawAttempts]
+        : [...rawAttempts, ...quietAttempts];
 
     let lastErr = null;
     for (const run of attempts) {
@@ -2316,6 +2333,10 @@ function renderSettingsTab(main, ig, settings) {
                 <input type="checkbox" id="crp-ig-s-autoreply" ${settings.autoReplyComments ? 'checked' : ''} />
                 She replies automatically when you comment on a post
             </label>
+            <label class="crp-row" style="font-size:13px;cursor:pointer;">
+                <input type="checkbox" id="crp-ig-s-usepreset" ${settings.useActivePreset !== false ? 'checked' : ''} />
+                Run AI prompts through active Chat Completion preset
+            </label>
         </div>
 
         <div class="crp-ig-card">
@@ -2338,6 +2359,7 @@ function renderSettingsTab(main, ig, settings) {
     wrap.querySelector('#crp-ig-s-behav').addEventListener('change', (e) => { settings.autoPostBehavior = e.target.value; saveSettings(); });
     wrap.querySelector('#crp-ig-s-autostatus').addEventListener('change', (e) => { settings.autoStatusEnabled = e.target.checked; saveSettings(); });
     wrap.querySelector('#crp-ig-s-autoreply').addEventListener('change', (e) => { settings.autoReplyComments = e.target.checked; saveSettings(); });
+    wrap.querySelector('#crp-ig-s-usepreset').addEventListener('change', (e) => { settings.useActivePreset = e.target.checked; saveSettings(); });
 
     wrap.querySelector('#crp-ig-s-test').addEventListener('click', async () => {
         const out = wrap.querySelector('#crp-ig-s-test-out');
@@ -2472,7 +2494,7 @@ function init() {
         registerChatHook();
     });
     obs.observe(document.body, { childList: true, subtree: true });
-    console.log('[CharGram / ComfyUI Ref Picker] Loaded v3.3.1.');
+    console.log('[CharGram / ComfyUI Ref Picker] Loaded v3.3.2.');
 }
 
 if (document.readyState === 'loading') {
