@@ -54,6 +54,7 @@ const DEFAULT_SETTINGS = {
     genMode: 'edit', // 'edit' (vae connected = exact local ImageEdit match, keeps face & glasses) | 'new_scene' (no vae)
     qualityMode: 'turbo', // 'turbo' (8 steps, CFG 1.0) | 'detail' (20 steps, CFG 3.5, bypass LoRA)
     formatPreset: 'post', // 'post' | 'square' | 'story'
+    captionStyle: 'story', // 'story' (short casual IG) | 'prose' (longer reflective narrative)
     steps: 8,
     cfg: 1.0,
     resolution: 1024,
@@ -698,21 +699,69 @@ Rules:
     );
 }
 
+function getCharacterLoreContext(maxChars = 1400) {
+    const info = getCharInfo();
+    const ctx = getCtx();
+    const parts = [];
+    const c = info.charObj;
+    const data = c?.data || c || {};
+
+    if (data.description) parts.push(`Character Description: ${String(data.description).trim().slice(0, 450)}`);
+    if (data.personality) parts.push(`Personality: ${String(data.personality).trim().slice(0, 260)}`);
+    if (data.scenario) parts.push(`Scenario: ${String(data.scenario).trim().slice(0, 260)}`);
+
+    // Collect enabled entries from Character Book (embedded lorebook)
+    const bookEntries = data?.character_book?.entries;
+    if (bookEntries) {
+        const list = Array.isArray(bookEntries) ? bookEntries : Object.values(bookEntries);
+        const texts = list
+            .filter((e) => e && e.enabled !== false && e.disable !== true && (e.content || e.entry))
+            .slice(0, 8)
+            .map((e) => String(e.content || e.entry).trim().slice(0, 220));
+        if (texts.length) parts.push(`Lorebook:\n- ${texts.join('\n- ')}`);
+    }
+
+    // Collect enabled entries from global/active World Info if exposed on context
+    const wi = ctx?.worldInfo || ctx?.world_info;
+    if (wi && typeof wi === 'object') {
+        const entries = wi.entries ? (Array.isArray(wi.entries) ? wi.entries : Object.values(wi.entries)) : [];
+        const wiTexts = entries
+            .filter((e) => e && !e.disable && e.content)
+            .slice(0, 6)
+            .map((e) => String(e.content).trim().slice(0, 200));
+        if (wiTexts.length) parts.push(`World Info:\n- ${wiTexts.join('\n- ')}`);
+    }
+
+    return parts.join('\n').slice(0, maxChars);
+}
+
 async function generatePostBundleWithGemma(customDirection = '') {
     const info = getCharInfo();
-    const snippet = getLastChatSnippet(4);
-    const sys = `You manage ${info.name}'s Instagram account. Return ONLY valid JSON (no markdown, no explanation) with keys:
+    const settings = getSettings();
+    const captionStyle = settings.captionStyle === 'prose' ? 'prose' : 'story';
+    const loreCtx = getCharacterLoreContext(1400);
+    const snippet = getLastChatSnippet(3);
+
+    const captionRule = captionStyle === 'prose'
+        ? `Write a lyrical, reflective **prose** caption (3–5 evocative natural sentences in ${info.name}'s inner voice, weaving in her persona, lore/background, feelings, and the current scenario; no hashtags unless subtle).`
+        : `Write a short, casual **story-style** Instagram caption (1–2 punchy sentences in ${info.name}'s authentic voice, reflecting her persona and current mood, plus optional 1–3 relevant hashtags).`;
+
+    const sys = `You manage ${info.name}'s Instagram account. Ground everything in her persona, lorebooks, and current scenario. Return ONLY valid JSON (no markdown, no explanation) with keys:
 - "idea": concrete visual scene idea in ENGLISH for a realistic photo (pose, expression, outfit, location, lighting; NO age or facial feature descriptions).
-- "caption": natural, authentic Instagram caption in ${info.name}'s voice (1-2 short sentences + optional 1-3 hashtags).
+- "caption": ${captionRule}
 - "location": short realistic location label (2-4 words).
 - "format": either "post" or "story".
 - "expression": short exact facial expression description in English.`;
 
-    const user = customDirection
-        ? `User direction for what ${info.name} is posting: "${customDirection}"\nOptional mood context:\n${snippet || '(none)'}`
-        : `Create one fresh, natural Instagram post or story idea based on ${info.name}'s current mood/chat:\n${snippet || '(relaxed everyday moment)'}`;
+    const ctxBlock = [
+        loreCtx ? `Persona & Lorebooks:\n${loreCtx}` : '',
+        `Recent Chat Scenario (last 3 messages):\n${snippet || '(relaxed everyday moment)'}`,
+        customDirection ? `User direction for what ${info.name} is posting: "${customDirection}"` : '',
+    ].filter(Boolean).join('\n\n');
 
-    const raw = await callLLM(sys, user, 420);
+    const user = `${ctxBlock}\n\nGenerate one authentic Instagram ${captionStyle === 'prose' ? 'post (prose caption)' : 'post/story'} that fits who ${info.name} truly is according to her lorebooks and persona.`;
+
+    const raw = await callLLM(sys, user, captionStyle === 'prose' ? 560 : 420);
     const obj = cleanJsonBlock(raw);
     return {
         idea: stripAgeMentions(obj.idea || customDirection || 'smiling casually with coffee by a sunlit window'),
@@ -725,27 +774,30 @@ async function generatePostBundleWithGemma(customDirection = '') {
 
 async function generateStatusNoteWithGemma() {
     const info = getCharInfo();
+    const loreCtx = getCharacterLoreContext(500);
     const snippet = getLastChatSnippet(3);
-    const sys = `You write a very short Instagram Note status bubble (max 55 characters, natural casual tone, 0-1 emoji) from ${info.name}. Output ONLY the note text, no quotes.`;
-    const user = `Write ${info.name}'s current Instagram status note based on this vibe:\n${snippet || '(chill everyday mood)'}`;
+    const sys = `You write a very short Instagram Note status bubble (max 55 characters, natural casual tone, 0-1 emoji) in ${info.name}'s authentic voice grounded in her persona and lore. Output ONLY the note text, no quotes.`;
+    const user = `${loreCtx ? `Persona/Lore:\n${loreCtx}\n\n` : ''}Current vibe:\n${snippet || '(chill everyday mood)'}`;
     const raw = await callLLM(sys, user, 80);
     return String(raw || '').replace(/^["'`]+|["'`]+$/g, '').trim().slice(0, 60);
 }
 
 async function generateBioWithGemma() {
     const info = getCharInfo();
-    const sys = `Write a short, authentic Instagram bio (1-2 short lines, max 120 chars) for ${info.name}. Output ONLY the bio.`;
-    const raw = await callLLM(sys, `Character name: ${info.name}. Context:\n${getLastChatSnippet(2) || '(everyday lifestyle)'}`, 120);
+    const loreCtx = getCharacterLoreContext(700);
+    const sys = `Write a short, authentic Instagram bio (1-2 short lines, max 120 chars) for ${info.name} based on her persona and lorebook. Output ONLY the bio.`;
+    const raw = await callLLM(sys, `Character: ${info.name}\n${loreCtx ? `${loreCtx}\n` : ''}Recent context:\n${getLastChatSnippet(2) || '(everyday lifestyle)'}`, 120);
     return String(raw || '').replace(/^["'`]+|["'`]+$/g, '').trim().slice(0, 150);
 }
 
 async function generateAiCommentsForPost(post, userComment = '') {
     const info = getCharInfo();
-    const sys = `Generate realistic Instagram comments strictly as a JSON object: {"comments": [{"author": "handle", "text": "comment"}]}. Keep comments short, casual, and authentic (no quotes around JSON).`;
+    const loreCtx = getCharacterLoreContext(800);
+    const sys = `Generate realistic Instagram comments strictly as a JSON object: {"comments": [{"author": "handle", "text": "comment"}]}. Base the tone, references, and relationships on the character's persona and lorebooks. Keep comments short, casual, and authentic.`;
     const user = userComment
-        ? `${info.name} (@${info.handle}) posted a photo with caption: "${post.caption}".\nA follower commented: "${userComment}".\nWrite 1 short in-character reply from "${info.handle}" responding directly to that comment.`
-        : `${info.name} (@${info.handle}) posted a photo at "${post.location || 'nearby'}" with caption: "${post.caption}".\nWrite 2 short, friendly casual comments from different mutual friends (make up realistic lowercase handles).`;
-    const raw = await callLLM(sys, user, 220);
+        ? `${loreCtx ? `Persona & Lore:\n${loreCtx}\n\n` : ''}${info.name} (@${info.handle}) posted a photo with caption: "${post.caption}".\nA follower commented: "${userComment}".\nWrite 1 short in-character reply from "${info.handle}" responding directly to that comment.`
+        : `${loreCtx ? `Persona & Lore:\n${loreCtx}\n\n` : ''}${info.name} (@${info.handle}) posted a photo at "${post.location || 'nearby'}" with caption: "${post.caption}".\nWrite 2 short, friendly casual comments from acquaintances/friends fitting her lore and world (realistic lowercase handles).`;
+    const raw = await callLLM(sys, user, 240);
     const obj = cleanJsonBlock(raw);
     return Array.isArray(obj.comments) ? obj.comments.filter((c) => c && c.text) : [];
 }
@@ -1866,6 +1918,13 @@ function renderStudioTab(main, ig, settings) {
                 <button type="button" class="crp-seg-btn ${settings.qualityMode === 'turbo' ? 'active' : ''}" id="crp-st-q-turbo">Fast Turbo (8 step)</button>
                 <button type="button" class="crp-seg-btn ${settings.qualityMode === 'detail' ? 'active' : ''}" id="crp-st-q-detail">High Detail (20 step)</button>
             </div>
+            <div>
+                <span class="crp-label">Caption Style (uses Lorebooks + Persona + Chat Scenario)</span>
+                <div class="crp-seg-2">
+                    <button type="button" class="crp-seg-btn ${settings.captionStyle !== 'prose' ? 'active' : ''}" id="crp-st-cap-story">Story (Short IG)</button>
+                    <button type="button" class="crp-seg-btn ${settings.captionStyle === 'prose' ? 'active' : ''}" id="crp-st-cap-prose">Prose (Narrative)</button>
+                </div>
+            </div>
             <div class="crp-row">
                 <input class="crp-input" id="crp-st-caption" placeholder="Caption (editable before posting)..." value="${escHtml(state.studioCaption)}" style="flex:2;" />
                 <input class="crp-input" id="crp-st-loc" placeholder="Location" value="${escHtml(state.studioLocation)}" style="flex:1;min-width:110px;" />
@@ -1987,6 +2046,8 @@ function renderStudioTab(main, ig, settings) {
     wrap.querySelector('#crp-st-mode-edit').addEventListener('click', () => { settings.genMode = 'edit'; saveSettings(); renderIgApp(); });
     wrap.querySelector('#crp-st-q-turbo').addEventListener('click', () => { settings.qualityMode = 'turbo'; saveSettings(); renderIgApp(); });
     wrap.querySelector('#crp-st-q-detail').addEventListener('click', () => { settings.qualityMode = 'detail'; saveSettings(); renderIgApp(); });
+    wrap.querySelector('#crp-st-cap-story').addEventListener('click', () => { settings.captionStyle = 'story'; saveSettings(); renderIgApp(); });
+    wrap.querySelector('#crp-st-cap-prose').addEventListener('click', () => { settings.captionStyle = 'prose'; saveSettings(); renderIgApp(); });
 
     // Gemma 4 Idea & Caption
     wrap.querySelector('#crp-st-ai-idea').addEventListener('click', async (e) => {
@@ -2362,7 +2423,7 @@ function init() {
         registerChatHook();
     });
     obs.observe(document.body, { childList: true, subtree: true });
-    console.log('[CharGram / ComfyUI Ref Picker] Loaded v3.1.1.');
+    console.log('[CharGram / ComfyUI Ref Picker] Loaded v3.2.0.');
 }
 
 if (document.readyState === 'loading') {
