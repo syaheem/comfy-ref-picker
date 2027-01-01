@@ -15,6 +15,9 @@ const DEFAULT_SETTINGS = {
     resolution: 1024,
     defaultPrompt: 'Place the character from the reference image in the scene described. Natural candid photography, realistic lighting and skin texture. Keep the face, hair, and identity identical to the reference image.',
     sendToChat: true,
+    autoOnReply: false,
+    autoExpandPrompt: true,
+    selectedIds: [],
     unetName: 'qwen-image-2.1-step90000-Q4_K_M.gguf',
     clipName: 'Qwen3VL-8B-Instruct-Q4_K_M.gguf',
     vaeName: 'qwen_image_2.1_vae_bf16.safetensors',
@@ -367,6 +370,84 @@ function getLastChatText() {
     return '';
 }
 
+async function generateDetailedPromptFromChat() {
+    const last = getLastChatText();
+    const fallback = `${last || 'A candid portrait of the character smiling warmly at the camera.'}\n\nNatural lighting, realistic skin texture, shallow depth of field. Keep the character's face, hair, and identity identical to the reference image(s).`;
+    const ctx = getCtx();
+    if (!ctx || typeof ctx.generateQuietPrompt !== 'function') return fallback;
+
+    const instruction =
+        `Based on the latest chat message below, write ONE detailed natural-English photographic image generation prompt describing the character's pose, expression, outfit, lighting, camera framing, setting, and mood. End with: "Keep the character's face, hair, and identity identical to the reference image(s)." Do NOT include dialogue, buzzwords like "8k", or extra commentary.\n\nLatest message:\n${last}`;
+    try {
+        const expanded = await ctx.generateQuietPrompt(instruction, false, false);
+        const clean = String(expanded || '').trim();
+        return clean.length > 15 ? clean : fallback;
+    } catch (e) {
+        console.warn('[ComfyUI Ref Picker] Auto-prompt fallback:', e);
+        return fallback;
+    }
+}
+
+let isAutoGenerating = false;
+
+async function runGenerationPipeline(promptText, onStatus = () => {}) {
+    const settings = getSettings();
+    const baseUrl = normalizeBaseUrl(settings.comfyUrl);
+    if (!baseUrl) throw new Error('ComfyUI URL is not set.');
+
+    if (!state.library.length) {
+        state.library = await dbLoadAll();
+    }
+    const selIds = (state.selectedIds.length ? state.selectedIds : (settings.selectedIds || []))
+        .filter((id) => state.library.some((x) => x.id === id))
+        .slice(0, MAX_REFS);
+    if (!selIds.length) throw new Error('No reference image selected.');
+
+    const uploadedNames = [];
+    for (let i = 0; i < selIds.length; i++) {
+        const id = selIds[i];
+        const item = state.library.find((x) => x.id === id);
+        if (!item) continue;
+        onStatus(`Uploading reference ${i + 1}/${selIds.length} to ComfyUI...`);
+        const dataUrl = state.editedDataUrls[id] || item.dataUrl;
+        const blob = dataUrlToBlob(dataUrl);
+        const remoteName = `tt_ref_${i + 1}_${Date.now()}.png`;
+        const savedName = await uploadImageToComfy(baseUrl, blob, remoteName);
+        uploadedNames.push(savedName);
+    }
+
+    onStatus('Sending workflow to ComfyUI...');
+    const workflow = buildWorkflow(uploadedNames, promptText, settings);
+    const outBlob = await queueAndWait(baseUrl, workflow, onStatus);
+    const outDataUrl = await blobToDataUrl(outBlob);
+    if (settings.sendToChat) {
+        await insertImageIntoChat(outDataUrl);
+    }
+    return outDataUrl;
+}
+
+async function handleAutoReply() {
+    const settings = getSettings();
+    if (!settings.autoOnReply || isAutoGenerating) return;
+    if (!normalizeBaseUrl(settings.comfyUrl)) return;
+    const savedSel = settings.selectedIds || [];
+    if (!state.selectedIds.length && !savedSel.length) return;
+
+    isAutoGenerating = true;
+    try {
+        window.toastr?.info?.('ComfyUI Ref Picker: creating prompt & generating image...', 'Auto Image');
+        const prompt = settings.autoExpandPrompt
+            ? await generateDetailedPromptFromChat()
+            : `${getLastChatText()}\n\nKeep the character's face, hair, and identity identical to the reference image(s).`;
+        await runGenerationPipeline(prompt, () => {});
+        window.toastr?.success?.('Auto image added to chat!', 'ComfyUI Ref Picker');
+    } catch (err) {
+        window.toastr?.error?.(String(err?.message || err), 'ComfyUI Ref Picker');
+    } finally {
+        isAutoGenerating = false;
+    }
+}
+
 // --- Interactive Crop / Lasso / Resize Editor ---
 function mountEditor(container, sourceDataUrl, onApply, onCancel) {
     let mode = 'lasso'; // 'lasso' | 'crop'
@@ -630,7 +711,10 @@ async function openPickerModal() {
                 <div>
                     <div class="crp-row" style="justify-content:space-between; margin-bottom:4px;">
                         <span class="crp-label" style="margin:0;">2. Edit / Scene Prompt</span>
-                        <button type="button" class="crp-btn" id="crp-use-last-btn">Use Last Chat Message</button>
+                        <div class="crp-row">
+                            <button type="button" class="crp-btn" id="crp-ai-prompt-btn">AI Prompt from Chat</button>
+                            <button type="button" class="crp-btn" id="crp-use-last-btn">Use Last Message</button>
+                        </div>
                     </div>
                     <textarea class="crp-textarea" id="crp-prompt-input" placeholder="Describe the scene, lighting, pose, outfit..."></textarea>
                 </div>
@@ -693,9 +777,16 @@ async function openPickerModal() {
         statusEl.className = `crp-status ${cls}`.trim();
     }
 
+    // Persist last selection inside settings so auto-generation knows which refs to use
+    if (!state.selectedIds.length && Array.isArray(settings.selectedIds) && settings.selectedIds.length) {
+        state.selectedIds = settings.selectedIds.filter((id) => state.library.some((x) => x.id === id)).slice(0, MAX_REFS);
+    }
+
     function renderGallery() {
         gallery.innerHTML = '';
         selSummary.textContent = `${state.selectedIds.length} / ${MAX_REFS} selected`;
+        settings.selectedIds = [...state.selectedIds];
+        saveSettings();
         if (!state.library.length) {
             gallery.innerHTML = `<div class="crp-empty">No saved reference images yet. Click <b>+ Add Images</b> above to add photos from your PC or phone.</div>`;
             return;
@@ -808,6 +899,13 @@ async function openPickerModal() {
         setStatus('Loaded last chat message into the prompt box.');
     });
 
+    backdrop.querySelector('#crp-ai-prompt-btn').addEventListener('click', async () => {
+        setStatus('Asking your chat LLM to write a detailed image prompt...');
+        const p = await generateDetailedPromptFromChat();
+        promptInput.value = p;
+        setStatus('Detailed prompt ready! Click Generate Image.', 'ok');
+    });
+
     cancelGenBtn.addEventListener('click', () => {
         state.activePollAbort = true;
         setStatus('Cancelling...', '');
@@ -913,6 +1011,14 @@ function addExtensionSettingsPanel() {
                         <input class="text_pole" id="crp-set-res" type="number" min="512" max="1536" step="64" value="${settings.resolution}" style="width:95px;" />
                     </label>
                 </div>
+                <label class="crp-row" style="font-size:12px; cursor:pointer;">
+                    <input type="checkbox" id="crp-set-auto" ${settings.autoOnReply ? 'checked' : ''} />
+                    Auto-generate image after every AI reply (uses selected refs)
+                </label>
+                <label class="crp-row" style="font-size:12px; cursor:pointer;">
+                    <input type="checkbox" id="crp-set-auto-expand" ${settings.autoExpandPrompt ? 'checked' : ''} />
+                    Ask chat LLM (Gemma) to write detailed prompt automatically
+                </label>
             </div>
         </div>
     `;
@@ -929,6 +1035,14 @@ function addExtensionSettingsPanel() {
     });
     wrap.querySelector('#crp-set-res').addEventListener('change', (e) => {
         settings.resolution = Number(e.target.value) || 1024;
+        saveSettings();
+    });
+    wrap.querySelector('#crp-set-auto').addEventListener('change', (e) => {
+        settings.autoOnReply = e.target.checked;
+        saveSettings();
+    });
+    wrap.querySelector('#crp-set-auto-expand').addEventListener('change', (e) => {
+        settings.autoExpandPrompt = e.target.checked;
         saveSettings();
     });
 }
@@ -949,15 +1063,30 @@ function addWandMenuButton() {
     menu.appendChild(btn);
 }
 
+function registerChatHook() {
+    const ctx = getCtx();
+    if (!ctx?.eventSource || !ctx?.event_types) return;
+    if (registerChatHook._bound) return;
+    const evt = ctx.event_types.CHARACTER_MESSAGE_RENDERED || ctx.event_types.MESSAGE_RECEIVED;
+    if (evt) {
+        ctx.eventSource.on(evt, () => {
+            setTimeout(handleAutoReply, 400);
+        });
+        registerChatHook._bound = true;
+    }
+}
+
 function init() {
     addExtensionSettingsPanel();
     addWandMenuButton();
+    registerChatHook();
     const obs = new MutationObserver(() => {
         addExtensionSettingsPanel();
         addWandMenuButton();
+        registerChatHook();
     });
     obs.observe(document.body, { childList: true, subtree: true });
-    console.log('[ComfyUI Ref Picker] Loaded.');
+    console.log('[ComfyUI Ref Picker] Loaded v1.1.0.');
 }
 
 if (document.readyState === 'loading') {
