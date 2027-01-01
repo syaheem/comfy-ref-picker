@@ -909,6 +909,59 @@ async function handleChatReplyHook() {
     }
 }
 
+async function quickGenerateFromChat(statusCb = () => {}) {
+    const settings = getSettings();
+    const baseUrl = normalizeBaseUrl(settings.comfyUrl);
+    if (!baseUrl) {
+        const msg = 'Set your ComfyUI URL in CharGram → Settings first.';
+        statusCb(msg, 'err');
+        window.toastr?.error?.(msg, 'CharGram');
+        return;
+    }
+    if (!state.library.length) state.library = await dbLoadAllImages();
+    const refIds = (state.selectedIds.length ? state.selectedIds : (settings.selectedIds || []))
+        .filter((id) => state.library.some((x) => x.id === id))
+        .slice(0, MAX_REFS);
+    if (!refIds.length && state.library.length) refIds.push(state.library[0].id);
+    if (!refIds.length) {
+        const msg = 'Add at least 1 reference photo in CharGram → Studio first.';
+        statusCb(msg, 'err');
+        window.toastr?.error?.(msg, 'CharGram');
+        return;
+    }
+    if (state.isGenerating) return;
+
+    state.isGenerating = true;
+    try {
+        statusCb('Reading latest chat scenario & writing English prompt...', '');
+        window.toastr?.info?.('Creating prompt from chat & generating image...', 'CharGram');
+        const prompt = await generateImagePrompt({
+            ideaText: '',
+            expression: state.studioExpression || '',
+            genMode: settings.genMode,
+            refCount: refIds.length,
+        });
+        const { outDataUrl } = await executeComfyGeneration({
+            refIds,
+            promptText: prompt,
+            formatPreset: settings.formatPreset || 'post',
+            genMode: settings.genMode,
+            qualityMode: settings.qualityMode,
+            onStatus: (s) => statusCb(s, ''),
+        });
+        await insertImageIntoChat(outDataUrl);
+        statusCb('Done! Image added to chat.', 'ok');
+        window.toastr?.success?.('Image added to chat!', 'CharGram');
+        return outDataUrl;
+    } catch (err) {
+        const em = String(err?.message || err);
+        statusCb(em, 'err');
+        window.toastr?.error?.(em, 'CharGram');
+    } finally {
+        state.isGenerating = false;
+    }
+}
+
 // --- Lasso / Crop / Resize Editor Modal ---
 function openEditorModal(item, onDone) {
     document.getElementById('crp-modal-backdrop')?.remove();
@@ -2064,10 +2117,13 @@ function addExtensionSettingsPanel() {
         </div>
         <div class="inline-drawer-content">
             <div class="crp-settings-box">
+                <button type="button" class="crp-btn crp-btn-primary" id="crp-drawer-quick-chat" style="width:100%;">
+                    <i class="fa-solid fa-image"></i> Generate Image (from Chat)
+                </button>
                 <button type="button" class="crp-btn crp-btn-ig" id="crp-drawer-open-ig" style="width:100%;">
                     <i class="fa-brands fa-instagram"></i> Open Instagram (Feed, Profile & Stories)
                 </button>
-                <button type="button" class="crp-btn crp-btn-primary" id="crp-drawer-open-studio" style="width:100%;">
+                <button type="button" class="crp-btn" id="crp-drawer-open-studio" style="width:100%;">
                     <i class="fa-solid fa-wand-magic-sparkles"></i> Open Post & Story Studio
                 </button>
                 <div class="crp-status" id="crp-drawer-status">Mode: ${settings.genMode === 'edit' ? 'In-Place Edit' : 'New Scene (Free Pose)'} · ${settings.qualityMode === 'detail' ? 'High Detail' : 'Turbo 8-step'}</div>
@@ -2084,6 +2140,14 @@ function addExtensionSettingsPanel() {
     `;
     target.appendChild(wrap);
 
+    wrap.querySelector('#crp-drawer-quick-chat').addEventListener('click', () => {
+        const st = wrap.querySelector('#crp-drawer-status');
+        quickGenerateFromChat((msg, cls) => {
+            if (!st) return;
+            st.textContent = msg;
+            st.className = `crp-status ${cls || ''}`.trim();
+        });
+    });
     wrap.querySelector('#crp-drawer-open-ig').addEventListener('click', () => openInstagramApp('feed'));
     wrap.querySelector('#crp-drawer-open-studio').addEventListener('click', () => openInstagramApp('studio'));
     wrap.querySelector('#crp-drawer-autopost').addEventListener('change', (e) => { settings.autoPostEnabled = e.target.checked; saveSettings(); });
@@ -2093,6 +2157,14 @@ function addExtensionSettingsPanel() {
 function addWandMenuButtons() {
     const menu = document.getElementById('extensionsMenu');
     if (!menu) return;
+    if (!document.getElementById('crp-wand-chat-btn')) {
+        const b0 = document.createElement('div');
+        b0.id = 'crp-wand-chat-btn';
+        b0.className = 'list-group-item flex-container flexGap5';
+        b0.innerHTML = `<i class="fa-solid fa-image"></i><span>Generate Image (from Chat)</span>`;
+        b0.addEventListener('click', () => { menu.style.display = 'none'; quickGenerateFromChat(); });
+        menu.appendChild(b0);
+    }
     if (!document.getElementById('crp-wand-ig-btn')) {
         const b1 = document.createElement('div');
         b1.id = 'crp-wand-ig-btn';
@@ -2138,7 +2210,7 @@ function init() {
         registerChatHook();
     });
     obs.observe(document.body, { childList: true, subtree: true });
-    console.log('[CharGram / ComfyUI Ref Picker] Loaded v2.0.0.');
+    console.log('[CharGram / ComfyUI Ref Picker] Loaded v2.0.1.');
 }
 
 if (document.readyState === 'loading') {
