@@ -438,22 +438,23 @@ async function runGenerationPipeline(promptText, onStatus = () => {}) {
         const id = selIds[i];
         const item = state.library.find((x) => x.id === id);
         if (!item) continue;
-        onStatus(`Uploading reference ${i + 1}/${selIds.length} to ComfyUI...`);
+        onStatus(`Uploading reference ${i + 1}/${selIds.length} (${item.name || 'image'})...`);
         const dataUrl = state.editedDataUrls[id] || item.dataUrl;
         const blob = dataUrlToBlob(dataUrl);
-        const remoteName = `tt_ref_${i + 1}_${Date.now()}.png`;
+        const nonce = Math.random().toString(36).slice(2, 7);
+        const remoteName = `tt_ref_${i + 1}_${Date.now()}_${nonce}.png`;
         const savedName = await uploadImageToComfy(baseUrl, blob, remoteName);
         uploadedNames.push(savedName);
     }
 
-    onStatus('Sending workflow to ComfyUI...');
+    onStatus(`Running ComfyUI with [${uploadedNames.join(', ')}]...`);
     const workflow = buildWorkflow(uploadedNames, promptText, settings);
     const outBlob = await queueAndWait(baseUrl, workflow, onStatus);
     const outDataUrl = await blobToDataUrl(outBlob);
     if (settings.sendToChat) {
         await insertImageIntoChat(outDataUrl);
     }
-    return outDataUrl;
+    return { outDataUrl, uploadedNames, promptText };
 }
 
 async function handleAutoReply() {
@@ -862,14 +863,14 @@ async function openPickerModal() {
                         setStatus('Asking chat LLM to write a fresh English prompt...');
                         const aiPrompt = await generateDetailedPromptFromChat(setStatus);
                         promptInput.value = aiPrompt;
-                        const outDataUrl = await runGenerationPipeline(aiPrompt, (s) => setStatus(s));
+                        const { outDataUrl, uploadedNames } = await runGenerationPipeline(aiPrompt, (s) => setStatus(s));
                         previewEl.innerHTML = `
                             <img src="${outDataUrl}" alt="Generated result" />
                             <div class="crp-row" style="justify-content:center; margin-top:8px;">
                                 <a class="crp-btn" href="${outDataUrl}" download="comfy_ref_${Date.now()}.png">Download Image</a>
                             </div>
                         `;
-                        setStatus('Done! Image inserted into chat.', 'ok');
+                        setStatus(`Done! Used ref: ${uploadedNames.join(', ')}`, 'ok');
                     } catch (err) {
                         setStatus(String(err?.message || err), 'err');
                     } finally {
@@ -1077,9 +1078,9 @@ async function triggerInstantFromId(itemId, statusCb = () => {}) {
         statusCb('Creating detailed English prompt...', '');
         window.toastr?.info?.('Creating prompt & generating image...', 'ComfyUI Ref Picker');
         const aiPrompt = await generateDetailedPromptFromChat(statusCb);
-        const outDataUrl = await runGenerationPipeline(aiPrompt, (s) => statusCb(s, ''));
-        statusCb('Done! Image added to chat.', 'ok');
-        window.toastr?.success?.('Image added to chat!', 'ComfyUI Ref Picker');
+        const { outDataUrl, uploadedNames } = await runGenerationPipeline(aiPrompt, (s) => statusCb(s, ''));
+        statusCb(`Done! Used ref: ${uploadedNames.join(', ')}`, 'ok');
+        window.toastr?.success?.(`Image added to chat! (ref: ${uploadedNames[0] || 'ok'})`, 'ComfyUI Ref Picker');
         return outDataUrl;
     } catch (err) {
         const em = String(err?.message || err);
@@ -1148,6 +1149,7 @@ function addExtensionSettingsPanel() {
                             <input type="file" id="crp-drawer-file" accept="image/*" multiple style="display:none;" />
                             <button type="button" class="menu_button" id="crp-drawer-add-btn">+ Add Images</button>
                             <button type="button" class="menu_button" id="crp-open-picker-btn">Lasso / Crop / Edit</button>
+                            <button type="button" class="menu_button" id="crp-reset-refs-btn">Reset Ref / Edits</button>
                         </div>
                         <label class="crp-label">ComfyUI URL
                             <input class="text_pole" id="crp-set-url" placeholder="https://your-tunnel.trycloudflare.com" value="${settings.comfyUrl}" />
@@ -1194,6 +1196,20 @@ function addExtensionSettingsPanel() {
     });
 
     wrap.querySelector('#crp-open-picker-btn').addEventListener('click', openPickerModal);
+    wrap.querySelector('#crp-reset-refs-btn').addEventListener('click', () => {
+        state.selectedIds = [];
+        state.editedDataUrls = {};
+        state.activePollAbort = true;
+        isAutoGenerating = false;
+        settings.selectedIds = [];
+        saveSettings();
+        const st = wrap.querySelector('#crp-drawer-status');
+        if (st) {
+            st.textContent = 'Reset complete — cleared selected reference, cached lasso/crops, and any stuck job.';
+            st.className = 'crp-status ok';
+        }
+        renderDrawerGallery(wrap);
+    });
     wrap.querySelector('#crp-set-url').addEventListener('change', (e) => {
         settings.comfyUrl = normalizeBaseUrl(e.target.value);
         saveSettings();
@@ -1257,7 +1273,7 @@ function init() {
         registerChatHook();
     });
     obs.observe(document.body, { childList: true, subtree: true });
-    console.log('[ComfyUI Ref Picker] Loaded v1.3.0.');
+    console.log('[ComfyUI Ref Picker] Loaded v1.3.1.');
 }
 
 if (document.readyState === 'loading') {
