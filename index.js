@@ -67,6 +67,7 @@ const DEFAULT_SETTINGS = {
     autoStatusEnabled: true,
     autoReplyComments: true,
     useActivePreset: true, // Run LLM calls through TauriTavern's active Chat Completion preset via generateQuietPrompt first
+    commentDirection: '', // Optional default direction for AI-generated follower comments
     unetName: 'qwen-image-2.1-step90000-Q4_K_M.gguf',
     clipName: 'Qwen3VL-8B-Instruct-Q4_K_M.gguf',
     vaeName: 'qwen_image_2.1_vae_bf16.safetensors',
@@ -885,9 +886,10 @@ async function generateBioWithGemma() {
     return String(raw || '').replace(/^["'`]+|["'`]+$/g, '').trim().slice(0, 150);
 }
 
-async function generateAiCommentsForPost(post, userComment = '') {
+async function generateAiCommentsForPost(post, userComment = '', commentDirection = '') {
     const info = getCharInfo();
     const ctx = getCtx();
+    const settings = getSettings();
     const userName = ctx?.name1 || 'You';
     const userPersona = ctx?.powerUserSettings?.persona_description || ctx?.persona_description || '';
     const loreCtx = getCharacterLoreContext(900);
@@ -896,8 +898,9 @@ async function generateAiCommentsForPost(post, userComment = '') {
         .slice(-6)
         .map((c) => `${c.author}: ${c.text}`)
         .join('\n');
+    const dir = String(commentDirection || settings.commentDirection || '').trim();
 
-    const sys = `Generate realistic Instagram comments strictly as a JSON object: {"comments": [{"author": "handle", "text": "comment"}]}. Match the exact natural language, dialect, slang, and cultural vibe of the character's persona and lorebooks (e.g., Manglish/local slang if her card uses it). Keep comments short, casual, and authentic.`;
+    const sys = `Generate realistic Instagram comments strictly as a JSON object: {"comments": [{"author": "handle", "text": "comment"}]}. Match the exact natural language, dialect, slang, and cultural vibe of the character's persona and lorebooks (e.g., Manglish/local slang if her card uses it). Followers/mutuals naturally call her "Kaklin" or "Alin". Keep comments short, casual, and authentic.`;
 
     const user = userComment
         ? [
@@ -913,8 +916,9 @@ async function generateAiCommentsForPost(post, userComment = '') {
             loreCtx ? `Character Persona & Lorebooks:\n${loreCtx}` : '',
             chatHist ? `Recent Chat Vibe:\n${chatHist}` : '',
             `Post by ${info.name} (@${info.handle}) at "${post.location || 'nearby'}" with caption: "${post.caption}".`,
+            dir ? `REQUIRED COMMENT TYPE / DIRECTION FROM USER: "${dir}"` : '',
             existingComments ? `Already commented:\n${existingComments}` : '',
-            `Write 3 to 4 realistic, varied comments mixing BOTH: (1) people mentioned in her lorebooks/world (if any) and (2) everyday random followers/mutuals with realistic lowercase handles. Make the comment section feel genuinely alive!`,
+            `Write 3 to 4 realistic, varied comments mixing BOTH: (1) people mentioned in her lorebooks/world (if any) and (2) everyday random followers/mutuals with realistic lowercase handles. Have followers naturally refer to her as "Kaklin" or "Alin".${dir ? ' Follow the user comment direction above closely!' : ''} Make the comment section feel genuinely alive!`,
         ].filter(Boolean).join('\n\n');
 
     const raw = await callLLM(sys, user, 320);
@@ -1182,8 +1186,12 @@ async function openChatImageModal() {
                 </button>
                 <div class="crp-status" id="crp-cm-status" style="display:none;"></div>
                 <details id="crp-cm-prompt-wrap" style="${state.studioLastPrompt ? '' : 'display:none;'}">
-                    <summary style="cursor:pointer;font-size:11px;color:#8e8e8e;">Show prompt used</summary>
-                    <div id="crp-cm-prompt-text" style="font-size:11px;color:#dcdcdc;background:#0d0d0d;padding:8px;border-radius:6px;margin-top:4px;white-space:pre-wrap;word-break:break-word;">${escHtml(state.studioLastPrompt || '')}</div>
+                    <summary style="cursor:pointer;font-size:11px;color:#8e8e8e;">Show / Edit prompt used</summary>
+                    <textarea class="crp-textarea" id="crp-cm-prompt-text" style="font-size:11px;min-height:84px;margin-top:6px;">${escHtml(state.studioLastPrompt || '')}</textarea>
+                    <div class="crp-row" style="margin-top:6px;">
+                        <button type="button" class="crp-btn crp-btn-sm" id="crp-cm-regen-prompt" style="flex:1;">↻ Regenerate Prompt</button>
+                        <button type="button" class="crp-btn crp-btn-sm crp-btn-primary" id="crp-cm-use-edited" style="flex:1;">Run This Prompt</button>
+                    </div>
                 </details>
                 <div class="crp-row-between" style="opacity:0.75;">
                     <input type="file" id="crp-cm-file" accept="image/*" multiple style="display:none;" />
@@ -1254,7 +1262,7 @@ async function openChatImageModal() {
         draw();
     });
 
-    genBtn.addEventListener('click', async () => {
+    const runModalGeneration = async (customPromptText = '') => {
         if (!state.selectedIds.length) {
             setStatus('Select at least 1 reference photo first.', 'err');
             return;
@@ -1268,28 +1276,33 @@ async function openChatImageModal() {
         genBtn.disabled = true;
         genBtn.textContent = 'Generating...';
         try {
-            setStatus('Reading persona, lorebooks & last 3 chat messages... (you can close this & keep chatting!)');
-            window.toastr?.info?.('Generating image in the background — keep chatting!', 'CharGram');
-            // Use the exact same 2-step pipeline as Posts/Studio (which works reliably!)
-            let ideaText = '';
-            let exprText = '';
-            try {
-                const bundle = await generatePostBundleWithGemma('');
-                ideaText = bundle.idea || '';
-                exprText = bundle.expression || '';
-            } catch (e) {
-                console.warn('[CharGram] bundle step fallback:', e);
+            let prompt = String(customPromptText || '').trim();
+            if (!prompt) {
+                setStatus('Reading preset, persona, lorebooks & last 3 chat messages... (you can close this & keep chatting!)');
+                window.toastr?.info?.('Generating image in the background — keep chatting!', 'CharGram');
+                let ideaText = '';
+                let exprText = '';
+                try {
+                    const bundle = await generatePostBundleWithGemma('');
+                    ideaText = bundle.idea || '';
+                    exprText = bundle.expression || '';
+                } catch (e) {
+                    console.warn('[CharGram] bundle step fallback:', e);
+                }
+                prompt = await generateImagePrompt({
+                    ideaText,
+                    expression: exprText,
+                    genMode: 'edit',
+                    refCount: state.selectedIds.length,
+                });
+            } else {
+                setStatus('Running ComfyUI with your edited prompt... (you can close this & keep chatting!)');
+                window.toastr?.info?.('Generating image in the background — keep chatting!', 'CharGram');
             }
-            const prompt = await generateImagePrompt({
-                ideaText,
-                expression: exprText,
-                genMode: 'edit',
-                refCount: state.selectedIds.length,
-            });
             state.studioLastPrompt = prompt;
             if (document.body.contains(promptWrap)) {
                 promptWrap.style.display = 'block';
-                promptTextEl.textContent = prompt;
+                promptTextEl.value = prompt;
             }
             const lp = document.getElementById('crp-drawer-last-prompt');
             if (lp) lp.textContent = prompt;
@@ -1304,7 +1317,7 @@ async function openChatImageModal() {
             });
             await insertImageIntoChat(outDataUrl);
             if (document.body.contains(statusEl)) {
-                setStatus('Done! Image added to chat. Open "Show prompt used" above to inspect the prompt.', 'ok');
+                setStatus('Done! Image added to chat. Open "Show / Edit prompt used" to tweak or regenerate.', 'ok');
             }
             window.toastr?.success?.('Image added to chat!', 'CharGram');
         } catch (err) {
@@ -1318,6 +1331,40 @@ async function openChatImageModal() {
                 genBtn.textContent = 'Generate';
             }
         }
+    };
+
+    genBtn.addEventListener('click', () => runModalGeneration(''));
+    bd.querySelector('#crp-cm-regen-prompt')?.addEventListener('click', async (e) => {
+        const b = e.currentTarget;
+        b.disabled = true; b.textContent = 'Regenerating...';
+        try {
+            setStatus('Regenerating fresh prompt from preset + last 3 messages...');
+            let ideaText = '', exprText = '';
+            try {
+                const bundle = await generatePostBundleWithGemma('');
+                ideaText = bundle.idea || '';
+                exprText = bundle.expression || '';
+            } catch (_) {}
+            const prompt = await generateImagePrompt({
+                ideaText,
+                expression: exprText,
+                genMode: 'edit',
+                refCount: Math.max(1, state.selectedIds.length),
+            });
+            state.studioLastPrompt = prompt;
+            promptWrap.style.display = 'block';
+            promptTextEl.value = prompt;
+            const lp = document.getElementById('crp-drawer-last-prompt');
+            if (lp) lp.textContent = prompt;
+            setStatus('Prompt regenerated! Review/edit it above or tap "Run This Prompt".', 'ok');
+        } catch (err) {
+            setStatus(String(err?.message || err), 'err');
+        } finally {
+            b.disabled = false; b.textContent = '↻ Regenerate Prompt';
+        }
+    });
+    bd.querySelector('#crp-cm-use-edited')?.addEventListener('click', () => {
+        runModalGeneration(promptTextEl.value.trim());
     });
 }
 
@@ -1748,6 +1795,10 @@ function buildPostCardElement(ig, post, onUpdate) {
             </div>
             <div class="crp-ig-time">${timeAgo(post.createdAt)}</div>
             ${post.prompt ? `<details style="margin-top:4px;"><summary style="font-size:10px;color:#777;cursor:pointer;">Show prompt used</summary><div style="font-size:11px;color:#cfcfcf;background:#0d0d0d;padding:6px 8px;border-radius:6px;margin-top:3px;white-space:pre-wrap;word-break:break-word;">${escHtml(post.prompt)}</div></details>` : ''}
+            <div class="crp-ig-comment-form" style="margin-top:6px;">
+                <input type="text" data-act="ai-comment-dir" placeholder="Type of comments to generate (optional, e.g. teasing / hype / asking location)..." style="font-size:11px; color:#bdbdbd;" />
+                <button type="button" class="crp-btn crp-btn-sm" data-act="ai-comments-gen" title="Generate follower comments matching your direction">✨ Comments</button>
+            </div>
             <div class="crp-ig-comment-form">
                 <input type="text" data-act="comment-input" placeholder="Add a comment..." />
                 <button type="button" class="crp-btn crp-btn-sm" data-act="comment-send">Post</button>
@@ -1777,20 +1828,24 @@ function buildPostCardElement(ig, post, onUpdate) {
         await insertImageIntoChat(post.dataUrl, `[Shared IG Post — ${ig.profile.handle}: ${post.caption || ''}]`);
         window.toastr?.success?.('Shared post to chat!', 'CharGram');
     });
-    el.querySelector('[data-act="ai-comments"]')?.addEventListener('click', async (e) => {
-        const btn = e.currentTarget;
-        btn.style.opacity = '0.4';
+    const runAiComments = async (btn) => {
+        const dirInp = el.querySelector('[data-act="ai-comment-dir"]');
+        const dir = dirInp ? dirInp.value.trim() : '';
+        if (btn) btn.style.opacity = '0.4';
         try {
-            const newComments = await generateAiCommentsForPost(post, '');
+            const newComments = await generateAiCommentsForPost(post, '', dir);
             post.comments = [...comments, ...newComments.map((c) => ({ id: uid('c'), author: c.author || 'friend', text: c.text, isUser: false, createdAt: Date.now() }))];
             await saveIgData(ig);
             onUpdate?.();
         } catch (err) {
             window.toastr?.error?.(err.message, 'CharGram');
         } finally {
-            btn.style.opacity = '1';
+            if (btn) btn.style.opacity = '1';
         }
-    });
+    };
+    el.querySelector('[data-act="ai-comments"]')?.addEventListener('click', (e) => runAiComments(e.currentTarget));
+    el.querySelector('[data-act="ai-comments-gen"]')?.addEventListener('click', (e) => runAiComments(e.currentTarget));
+    el.querySelector('[data-act="ai-comment-dir"]')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') runAiComments(null); });
     el.querySelectorAll('.crp-ig-comment-del').forEach((b) => {
         b.addEventListener('click', async () => {
             const cid = b.dataset.cid;
@@ -2580,7 +2635,7 @@ function init() {
         registerChatHook();
     });
     obs.observe(document.body, { childList: true, subtree: true });
-    console.log('[CharGram / ComfyUI Ref Picker] Loaded v3.4.1.');
+    console.log('[CharGram / ComfyUI Ref Picker] Loaded v3.5.0.');
 }
 
 if (document.readyState === 'loading') {
