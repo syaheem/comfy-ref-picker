@@ -794,12 +794,37 @@ async function generateBioWithGemma() {
 
 async function generateAiCommentsForPost(post, userComment = '') {
     const info = getCharInfo();
-    const loreCtx = getCharacterLoreContext(800);
+    const ctx = getCtx();
+    const userName = ctx?.name1 || 'You';
+    const userPersona = ctx?.powerUserSettings?.persona_description || ctx?.persona_description || '';
+    const loreCtx = getCharacterLoreContext(900);
+    const chatHist = getLastChatSnippet(6);
+    const existingComments = (post.comments || [])
+        .slice(-6)
+        .map((c) => `${c.author}: ${c.text}`)
+        .join('\n');
+
     const sys = `Generate realistic Instagram comments strictly as a JSON object: {"comments": [{"author": "handle", "text": "comment"}]}. Match the exact natural language, dialect, slang, and cultural vibe of the character's persona and lorebooks (e.g., Manglish/local slang if her card uses it). Keep comments short, casual, and authentic.`;
+
     const user = userComment
-        ? `${loreCtx ? `Persona & Lore:\n${loreCtx}\n\n` : ''}${info.name} (@${info.handle}) posted a photo with caption: "${post.caption}".\nA follower commented: "${userComment}".\nWrite 1 short in-character reply from "${info.handle}" responding directly to that comment.`
-        : `${loreCtx ? `Persona & Lore:\n${loreCtx}\n\n` : ''}${info.name} (@${info.handle}) posted a photo at "${post.location || 'nearby'}" with caption: "${post.caption}".\nWrite 2 short, friendly casual comments from acquaintances/friends fitting her lore and world (realistic lowercase handles).`;
-    const raw = await callLLM(sys, user, 240);
+        ? [
+            loreCtx ? `Character Persona & Lorebooks:\n${loreCtx}` : '',
+            userPersona ? `Who the commenter (${userName}) is:\n${String(userPersona).trim().slice(0, 400)}` : `Commenter name: ${userName}`,
+            chatHist ? `Recent Chat History between ${userName} and ${info.name}:\n${chatHist}` : '',
+            `Post caption: "${post.caption}" (location: "${post.location || ''}")`,
+            existingComments ? `Other comments on this post:\n${existingComments}` : '',
+            `${userName} just commented: "${userComment}"`,
+            `Write 1 short, natural in-character reply from "${info.handle}" that remembers who ${userName} is and the chat history above.`,
+        ].filter(Boolean).join('\n\n')
+        : [
+            loreCtx ? `Character Persona & Lorebooks:\n${loreCtx}` : '',
+            chatHist ? `Recent Chat Vibe:\n${chatHist}` : '',
+            `Post by ${info.name} (@${info.handle}) at "${post.location || 'nearby'}" with caption: "${post.caption}".`,
+            existingComments ? `Already commented:\n${existingComments}` : '',
+            `Write 3 to 4 realistic, varied comments mixing BOTH: (1) people mentioned in her lorebooks/world (if any) and (2) everyday random followers/mutuals with realistic lowercase handles. Make the comment section feel genuinely alive!`,
+        ].filter(Boolean).join('\n\n');
+
+    const raw = await callLLM(sys, user, 320);
     const obj = cleanJsonBlock(raw);
     return Array.isArray(obj.comments) ? obj.comments.filter((c) => c && c.text) : [];
 }
@@ -2425,7 +2450,7 @@ function init() {
         registerChatHook();
     });
     obs.observe(document.body, { childList: true, subtree: true });
-    console.log('[CharGram / ComfyUI Ref Picker] Loaded v3.2.1.');
+    console.log('[CharGram / ComfyUI Ref Picker] Loaded v3.2.2.');
 }
 
 if (document.readyState === 'loading') {
