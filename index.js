@@ -15,6 +15,7 @@ const DEFAULT_SETTINGS = {
     resolution: 1024,
     defaultPrompt: 'Place the character from the reference image in the scene described. Natural candid photography, realistic lighting and skin texture. Keep the face, hair, and identity identical to the reference image.',
     sendToChat: true,
+    instantOnClick: true,
     autoOnReply: false,
     autoExpandPrompt: true,
     selectedIds: [],
@@ -370,22 +371,42 @@ function getLastChatText() {
     return '';
 }
 
-async function generateDetailedPromptFromChat() {
+async function generateDetailedPromptFromChat(onStatus = () => {}) {
     const last = getLastChatText();
-    const fallback = `${last || 'A candid portrait of the character smiling warmly at the camera.'}\n\nNatural lighting, realistic skin texture, shallow depth of field. Keep the character's face, hair, and identity identical to the reference image(s).`;
+    const fallback = `A candid photograph of the character from the reference image in the current scene. Natural lighting, realistic skin texture, shallow depth of field. Keep the face, hair, and identity identical to the reference image.`;
     const ctx = getCtx();
-    if (!ctx || typeof ctx.generateQuietPrompt !== 'function') return fallback;
-
-    const instruction =
-        `Based on the latest chat message below, write ONE detailed natural-English photographic image generation prompt describing the character's pose, expression, outfit, lighting, camera framing, setting, and mood. End with: "Keep the character's face, hair, and identity identical to the reference image(s)." Do NOT include dialogue, buzzwords like "8k", or extra commentary.\n\nLatest message:\n${last}`;
-    try {
-        const expanded = await ctx.generateQuietPrompt(instruction, false, false);
-        const clean = String(expanded || '').trim();
-        return clean.length > 15 ? clean : fallback;
-    } catch (e) {
-        console.warn('[ComfyUI Ref Picker] Auto-prompt fallback:', e);
+    if (!ctx || typeof ctx.generateQuietPrompt !== 'function') {
+        onStatus('Chat LLM unavailable — using generic English scene prompt.', 'err');
         return fallback;
     }
+
+    const instruction =
+        `Based on the latest chat message below, write ONE fresh, detailed photographic image generation prompt strictly in ENGLISH (if the message is in another language, translate the scene details into natural English). Describe the character's pose, facial expression, clothing, camera framing, lighting, setting, and mood. Do NOT copy dialogue verbatim, do NOT use buzzwords like "8k" or "masterpiece", and do NOT include commentary. Output ONLY the English prompt, ending with: "Keep the character's face, hair, and identity identical to the reference image."\n\nLatest message:\n${last || '(beginning of scene)'}`;
+
+    const attempts = [
+        () => ctx.generateQuietPrompt({ quietPrompt: instruction, skipWIAN: true, quietToLoud: false }),
+        () => ctx.generateQuietPrompt(instruction, false, true),
+        () => ctx.generateQuietPrompt(instruction),
+    ];
+
+    let lastErr = null;
+    for (const run of attempts) {
+        try {
+            const expanded = await run();
+            const clean = String(expanded || '')
+                .replace(/^["'`]+|["'`]+$/g, '')
+                .trim();
+            if (clean.length > 20) {
+                return clean;
+            }
+        } catch (e) {
+            lastErr = e;
+        }
+    }
+
+    console.warn('[ComfyUI Ref Picker] generateQuietPrompt failed:', lastErr);
+    onStatus(`LLM prompt error: ${lastErr?.message || 'empty response'} — using fallback English prompt.`, 'err');
+    return fallback;
 }
 
 let isAutoGenerating = false;
@@ -737,6 +758,10 @@ async function openPickerModal() {
                         </select>
                     </div>
                     <label class="crp-row" style="font-size:12px; color:#c8d0df; margin-top:16px; cursor:pointer;">
+                        <input type="checkbox" id="crp-instant-click" ${settings.instantOnClick ? 'checked' : ''} />
+                        1-tap generate on photo click
+                    </label>
+                    <label class="crp-row" style="font-size:12px; color:#c8d0df; margin-top:16px; cursor:pointer;">
                         <input type="checkbox" id="crp-send-chat" ${settings.sendToChat ? 'checked' : ''} />
                         Insert in chat
                     </label>
@@ -764,6 +789,7 @@ async function openPickerModal() {
     const stepsInput = backdrop.querySelector('#crp-steps-input');
     const resInput = backdrop.querySelector('#crp-res-input');
     const sendChatChk = backdrop.querySelector('#crp-send-chat');
+    const instantClickChk = backdrop.querySelector('#crp-instant-click');
     const statusEl = backdrop.querySelector('#crp-status');
     const previewEl = backdrop.querySelector('#crp-preview');
     const selSummary = backdrop.querySelector('#crp-sel-summary');
@@ -804,8 +830,45 @@ async function openPickerModal() {
                     <button type="button" class="crp-thumb-mini del" title="Delete">&times;</button>
                 </div>
             `;
-            card.addEventListener('click', (e) => {
+            card.addEventListener('click', async (e) => {
                 if (e.target.closest('.crp-thumb-mini')) return;
+                if (instantClickChk.checked) {
+                    // 1-tap mode: select just this photo, generate fresh English prompt via LLM, and run immediately
+                    state.selectedIds = [item.id];
+                    renderGallery();
+                    settings.instantOnClick = true;
+                    settings.comfyUrl = normalizeBaseUrl(urlInput.value);
+                    settings.steps = Number(stepsInput.value) || 8;
+                    settings.resolution = Number(resInput.value) || 1024;
+                    settings.sendToChat = sendChatChk.checked;
+                    saveSettings();
+                    if (!settings.comfyUrl) {
+                        setStatus('Enter your ComfyUI URL first.', 'err');
+                        return;
+                    }
+                    genBtn.disabled = true;
+                    cancelGenBtn.style.display = 'inline-flex';
+                    previewEl.innerHTML = '';
+                    try {
+                        setStatus('Asking chat LLM to write a fresh English prompt...');
+                        const aiPrompt = await generateDetailedPromptFromChat(setStatus);
+                        promptInput.value = aiPrompt;
+                        const outDataUrl = await runGenerationPipeline(aiPrompt, (s) => setStatus(s));
+                        previewEl.innerHTML = `
+                            <img src="${outDataUrl}" alt="Generated result" />
+                            <div class="crp-row" style="justify-content:center; margin-top:8px;">
+                                <a class="crp-btn" href="${outDataUrl}" download="comfy_ref_${Date.now()}.png">Download Image</a>
+                            </div>
+                        `;
+                        setStatus('Done! Image inserted into chat.', 'ok');
+                    } catch (err) {
+                        setStatus(String(err?.message || err), 'err');
+                    } finally {
+                        genBtn.disabled = false;
+                        cancelGenBtn.style.display = 'none';
+                    }
+                    return;
+                }
                 const idx = state.selectedIds.indexOf(item.id);
                 if (idx >= 0) {
                     state.selectedIds.splice(idx, 1);
@@ -899,11 +962,16 @@ async function openPickerModal() {
         setStatus('Loaded last chat message into the prompt box.');
     });
 
+    instantClickChk.addEventListener('change', () => {
+        settings.instantOnClick = instantClickChk.checked;
+        saveSettings();
+    });
+
     backdrop.querySelector('#crp-ai-prompt-btn').addEventListener('click', async () => {
-        setStatus('Asking your chat LLM to write a detailed image prompt...');
-        const p = await generateDetailedPromptFromChat();
+        setStatus('Asking your chat LLM to write a fresh English prompt...');
+        const p = await generateDetailedPromptFromChat(setStatus);
         promptInput.value = p;
-        setStatus('Detailed prompt ready! Click Generate Image.', 'ok');
+        setStatus('Detailed English prompt ready! Click Generate Image.', 'ok');
     });
 
     cancelGenBtn.addEventListener('click', () => {
@@ -1086,7 +1154,7 @@ function init() {
         registerChatHook();
     });
     obs.observe(document.body, { childList: true, subtree: true });
-    console.log('[ComfyUI Ref Picker] Loaded v1.1.0.');
+    console.log('[ComfyUI Ref Picker] Loaded v1.2.0.');
 }
 
 if (document.readyState === 'loading') {
