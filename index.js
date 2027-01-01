@@ -373,25 +373,29 @@ function getLastChatText() {
 
 async function generateDetailedPromptFromChat(onStatus = () => {}) {
     const last = getLastChatText();
-    const fallback = `A candid photograph of the character from the reference image in the current scene. Natural lighting, realistic skin texture, shallow depth of field. Keep the face, hair, and identity identical to the reference image.`;
+    const cleanLast = last.replace(/\*+/g, '').replace(/\s+/g, ' ').trim().slice(0, 500);
+    const fallback = cleanLast
+        ? `Create a brand-new candid photograph placing the person from the reference image in a completely new scene, pose, background, and situation-appropriate outfit based on this moment: ${cleanLast}. Completely replace the original background, lighting, and pose from the reference image. Keep only the person's face and identity from the reference image.`
+        : `Create a brand-new candid photograph placing the person from the reference image in a warm sunlit cafe, smiling naturally at the camera in casual clothes. Completely replace the original background, lighting, and pose from the reference image. Keep only the person's face and identity from the reference image.`;
     const ctx = getCtx();
     if (!ctx || typeof ctx.generateQuietPrompt !== 'function') {
-        onStatus('Chat LLM unavailable — using generic English scene prompt.', 'err');
+        onStatus('Using direct scene prompt (chat LLM quiet API unavailable).', '');
         return fallback;
     }
 
     const instruction =
-        `Based on the latest chat message below, write ONE fresh, highly detailed photographic image generation prompt strictly in ENGLISH (if the message is in another language, translate and adapt everything into natural English).
+        `Based on the latest chat message below, write ONE fresh, highly detailed photographic image-edit prompt strictly in ENGLISH (if the message is in another language, translate everything into natural English).
 Requirements:
-- Refer to the subject ONLY as "the person from the reference image" — NEVER mention or guess age, ethnicity, nationality, skin tone, face shape, eye color, nose, lips, hair color, hairstyle, or any physical facial features, because those must come strictly from the reference image without modification.
-- Describe the action and body language in concrete detail: exact pose, movement, posture, hand placement, head tilt, facial expression (emotion/gaze only, not facial features), and interaction with surroundings/objects.
-- Choose clothing that naturally fits the current situation, location, and mood of the scene (do NOT lock or copy the outfit from the reference photo unless the scene matches it).
-- Describe camera framing (close-up, waist-up, or medium shot), lens feel, lighting direction, shadows, and background details.
+- Start with: "Create a brand-new candid photograph placing the person from the reference image in a completely new setting, pose, and outfit:"
+- Refer to the subject ONLY as "the person from the reference image" — NEVER mention or guess age, ethnicity, nationality, skin tone, face shape, eye color, nose, lips, hair color, hairstyle, or any physical facial features.
+- Describe the NEW action and body language in concrete detail: exact pose, movement, posture, hand placement, head tilt, facial expression (emotion/gaze only), and interaction with objects/surroundings.
+- Choose NEW clothing that fits the current situation and location (explicitly change the outfit and background away from the reference photo).
+- Describe camera framing (close-up, waist-up, or medium shot), lighting direction, shadows, and rich background details.
 - Do NOT copy dialogue verbatim, do NOT use buzzwords like "8k" or "masterpiece", and do NOT add commentary or quotes.
-- Output ONLY the English prompt, ending with: "Keep the exact face, facial features, hair, and identity identical to the reference image without altering how they look."
+- End with: "Completely replace the original background, pose, and outfit from the reference image while keeping only the exact face and identity from the reference image."
 
 Latest message:
-${last || '(beginning of scene)'}`;
+${cleanLast || '(beginning of scene)'}`;
 
     const attempts = [
         () => ctx.generateQuietPrompt({ quietPrompt: instruction, skipWIAN: true, quietToLoud: false }),
@@ -415,7 +419,7 @@ ${last || '(beginning of scene)'}`;
     }
 
     console.warn('[ComfyUI Ref Picker] generateQuietPrompt failed:', lastErr);
-    onStatus(`LLM prompt error: ${lastErr?.message || 'empty response'} — using fallback English prompt.`, 'err');
+    onStatus(`LLM quiet prompt failed (${lastErr?.message || 'empty'}) — using scene fallback.`, 'err');
     return fallback;
 }
 
@@ -1095,7 +1099,7 @@ function init() {
         registerChatHook();
     });
     obs.observe(document.body, { childList: true, subtree: true });
-    console.log('[ComfyUI Ref Picker] Loaded v1.4.0.');
+    console.log('[ComfyUI Ref Picker] Loaded v1.4.1.');
 }
 
 if (document.readyState === 'loading') {
