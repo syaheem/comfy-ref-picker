@@ -167,8 +167,19 @@ async function uploadImageToComfy(baseUrl, blob, filename) {
     return data.name || filename;
 }
 
-function buildWorkflow(uploadedNames, promptText, settings) {
+function computeTargetDims(imgW, imgH, res) {
+    const targetArea = res * res;
+    const ratio = Math.min(4, Math.max(0.25, (imgW || 1024) / (imgH || 1024)));
+    const w = Math.max(256, 32 * Math.round(Math.sqrt(targetArea * ratio) / 32));
+    const h = Math.max(256, 32 * Math.round(Math.sqrt(targetArea / ratio) / 32));
+    return { width: w, height: h };
+}
+
+function buildWorkflow(uploadedNames, promptText, settings, dims) {
     const seed = Math.floor(Math.random() * 2147483647);
+    const res = Number(settings.resolution) || 1024;
+    const outW = dims?.width || res;
+    const outH = dims?.height || res;
     const wf = {
         '3': {
             class_type: 'CLIPLoaderGGUF',
@@ -190,7 +201,15 @@ function buildWorkflow(uploadedNames, promptText, settings) {
                 vae: ['4', 0],
                 prompt: promptText,
                 negative_prompt: '',
-                resolution: Number(settings.resolution) || 1024,
+                resolution: res,
+            },
+        },
+        '9': {
+            class_type: 'EmptyLatentImage',
+            inputs: {
+                width: outW,
+                height: outH,
+                batch_size: 1,
             },
         },
         '10': {
@@ -221,8 +240,8 @@ function buildWorkflow(uploadedNames, promptText, settings) {
                 model: ['12', 0],
                 max_shift: 0.6935483870967742,
                 base_shift: 0.5,
-                width: Number(settings.resolution) || 1024,
-                height: Number(settings.resolution) || 1024,
+                width: outW,
+                height: outH,
             },
         },
         '14': {
@@ -231,7 +250,7 @@ function buildWorkflow(uploadedNames, promptText, settings) {
                 model: ['13', 0],
                 positive: ['5', 0],
                 negative: ['5', 1],
-                latent_image: ['5', 2],
+                latent_image: ['9', 0],
                 seed,
                 steps: Number(settings.steps) || 8,
                 cfg: Number(settings.cfg) || 1.0,
@@ -371,31 +390,39 @@ function getLastChatText() {
     return '';
 }
 
+function stripAgeMentions(text) {
+    return String(text || '')
+        .replace(/\b\d{1,2}[\s-]*(year[s]?[\s-]*old|yr[s]?[\s-]*old|y\.?o\.?)\b/gi, '')
+        .replace(/\b(in\s+(her|his|their)\s+(early|mid|late)?\s*(teens|twenties|thirties|forties|fifties|\d0s))\b/gi, '')
+        .replace(/\b(aged?\s+\d{1,2}|teenage[r]?|adolescent|youthful|young|elderly|middle-aged)\b/gi, '')
+        .replace(/\s{2,}/g, ' ')
+        .replace(/\s+,/g, ',')
+        .trim();
+}
+
 async function generateDetailedPromptFromChat(onStatus = () => {}) {
     const last = getLastChatText();
     const cleanLast = last.replace(/\*+/g, '').replace(/\s+/g, ' ').trim().slice(0, 500);
     const fallback = cleanLast
-        ? `Create a brand-new candid photograph placing the person from the reference image in a completely new scene, pose, background, and situation-appropriate outfit based on this moment: ${cleanLast}. Completely replace the original background, lighting, and pose from the reference image. Keep only the person's face and identity from the reference image.`
-        : `Create a brand-new candid photograph placing the person from the reference image in a warm sunlit cafe, smiling naturally at the camera in casual clothes. Completely replace the original background, lighting, and pose from the reference image. Keep only the person's face and identity from the reference image.`;
+        ? `Place the person from the reference image in this new scene: ${cleanLast}. Change the background, lighting, pose, and outfit to match the scene. Keep her exact face and glasses unchanged from the reference image.`
+        : `Place the person from the reference image in a cozy sunlit room, relaxing in casual clothes with warm natural window light. Change the background, pose, and outfit. Keep her exact face and glasses unchanged from the reference image.`;
     const ctx = getCtx();
     if (!ctx || typeof ctx.generateQuietPrompt !== 'function') {
-        onStatus('Using direct scene prompt (chat LLM quiet API unavailable).', '');
-        return fallback;
+        return stripAgeMentions(fallback);
     }
 
     const instruction =
-        `Based on the latest chat message below, write ONE fresh, highly detailed photographic image-edit prompt strictly in ENGLISH (if the message is in another language, translate everything into natural English).
-Requirements:
-- Start with: "Create a brand-new candid photograph placing the person from the reference image in a completely new setting, pose, and outfit:"
-- Refer to the subject ONLY as "the person from the reference image" — NEVER mention or guess age, ethnicity, nationality, skin tone, face shape, eye color, nose, lips, hair color, hairstyle, or any physical facial features.
-- Describe the NEW action and body language in concrete detail: exact pose, movement, posture, hand placement, head tilt, facial expression (emotion/gaze only), and interaction with objects/surroundings.
-- Choose NEW clothing that fits the current situation and location (explicitly change the outfit and background away from the reference photo).
-- Describe camera framing (close-up, waist-up, or medium shot), lighting direction, shadows, and rich background details.
-- Do NOT copy dialogue verbatim, do NOT use buzzwords like "8k" or "masterpiece", and do NOT add commentary or quotes.
-- End with: "Completely replace the original background, pose, and outfit from the reference image while keeping only the exact face and identity from the reference image."
+        `Write ONE vivid, direct photographic image-edit prompt strictly in ENGLISH based ONLY on the single message below (ignore any earlier messages or character bio).
+Rules:
+- Start with: "Place the person from the reference image..."
+- NEVER mention age, numbers of years, "young", "teen", "in her 20s", ethnicity, skin tone, face shape, eyes, nose, lips, hair, or describe/change her glasses — her face and glasses must stay 100% identical to the reference image.
+- Describe the NEW scene concretely in 2 to 4 natural sentences: exact action, pose, body language, hand placement, expression, gaze direction, NEW outfit appropriate to the situation, NEW background/location, camera framing (waist-up or medium shot), and lighting.
+- Make sure the prompt clearly changes the background, pose, and clothing to the new scene so it does NOT stay on the original reference photo.
+- End with: "Keep her exact face and glasses identical to the reference image."
+- Output ONLY the English prompt, nothing else.
 
-Latest message:
-${cleanLast || '(beginning of scene)'}`;
+Message:
+${cleanLast || '(casual everyday moment)'}`;
 
     const attempts = [
         () => ctx.generateQuietPrompt({ quietPrompt: instruction, skipWIAN: true, quietToLoud: false }),
@@ -407,9 +434,9 @@ ${cleanLast || '(beginning of scene)'}`;
     for (const run of attempts) {
         try {
             const expanded = await run();
-            const clean = String(expanded || '')
-                .replace(/^["'`]+|["'`]+$/g, '')
-                .trim();
+            const clean = stripAgeMentions(
+                String(expanded || '').replace(/^["'`]+|["'`]+$/g, '').trim()
+            );
             if (clean.length > 20) {
                 return clean;
             }
@@ -419,8 +446,7 @@ ${cleanLast || '(beginning of scene)'}`;
     }
 
     console.warn('[ComfyUI Ref Picker] generateQuietPrompt failed:', lastErr);
-    onStatus(`LLM quiet prompt failed (${lastErr?.message || 'empty'}) — using scene fallback.`, 'err');
-    return fallback;
+    return stripAgeMentions(fallback);
 }
 
 let isAutoGenerating = false;
@@ -439,12 +465,19 @@ async function runGenerationPipeline(promptText, onStatus = () => {}) {
     if (!selIds.length) throw new Error('No reference image selected.');
 
     const uploadedNames = [];
+    let firstDims = null;
     for (let i = 0; i < selIds.length; i++) {
         const id = selIds[i];
         const item = state.library.find((x) => x.id === id);
         if (!item) continue;
         onStatus(`Uploading reference ${i + 1}/${selIds.length} (${item.name || 'image'})...`);
         const dataUrl = state.editedDataUrls[id] || item.dataUrl;
+        if (!firstDims) {
+            try {
+                const imgEl = await loadImageEl(dataUrl);
+                firstDims = computeTargetDims(imgEl.width, imgEl.height, Number(settings.resolution) || 1024);
+            } catch (_) {}
+        }
         const blob = dataUrlToBlob(dataUrl);
         const nonce = Math.random().toString(36).slice(2, 7);
         const remoteName = `tt_ref_${i + 1}_${Date.now()}_${nonce}.png`;
@@ -453,7 +486,7 @@ async function runGenerationPipeline(promptText, onStatus = () => {}) {
     }
 
     onStatus(`Running ComfyUI with [${uploadedNames.join(', ')}]...`);
-    const workflow = buildWorkflow(uploadedNames, promptText, settings);
+    const workflow = buildWorkflow(uploadedNames, promptText, settings, firstDims);
     const outBlob = await queueAndWait(baseUrl, workflow, onStatus);
     const outDataUrl = await blobToDataUrl(outBlob);
     if (settings.sendToChat) {
@@ -1099,7 +1132,7 @@ function init() {
         registerChatHook();
     });
     obs.observe(document.body, { childList: true, subtree: true });
-    console.log('[ComfyUI Ref Picker] Loaded v1.4.1.');
+    console.log('[ComfyUI Ref Picker] Loaded v1.4.2.');
 }
 
 if (document.readyState === 'loading') {
