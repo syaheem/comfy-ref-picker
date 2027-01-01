@@ -376,9 +376,7 @@ function computeEditDims(imgW, imgH, res) {
 function buildWorkflow(uploadedNames, promptText, settings, dims, overrides = {}) {
     const seed = Math.floor(Math.random() * 2147483647);
     const res = Number(settings.resolution) || 1024;
-    const genMode = overrides.genMode || settings.genMode || 'new_scene';
     const qualityMode = overrides.qualityMode || settings.qualityMode || 'turbo';
-    const isEdit = genMode === 'edit';
     const isDetail = qualityMode === 'detail';
 
     const outW = dims?.width || res;
@@ -387,16 +385,15 @@ function buildWorkflow(uploadedNames, promptText, settings, dims, overrides = {}
     const cfg = isDetail ? 3.5 : (Number(settings.cfg) || 1.0);
     const negPrompt = isDetail ? NEGATIVE_DETAIL_PROMPT : '';
 
+    // Always connect `vae` to `TextEncodeQwenImage21` (identical to local ImageEdit.json)
+    // so `reference_latents` are ALWAYS spliced into the DiT to preserve her exact face & glasses.
     const teInputs = {
         clip: ['3', 0],
+        vae: ['4', 0],
         prompt: promptText,
         negative_prompt: negPrompt,
         resolution: res,
     };
-    if (isEdit) {
-        // Attach VAE ONLY in In-Place Edit mode so `keep_vision=True` in New Scene mode
-        teInputs.vae = ['4', 0];
-    }
 
     const wf = {
         '3': {
@@ -474,7 +471,7 @@ function buildWorkflow(uploadedNames, promptText, settings, dims, overrides = {}
             class_type: 'SaveImage',
             inputs: {
                 images: ['15', 0],
-                filename_prefix: isEdit ? 'tauritavern_ig_edit' : 'tauritavern_ig_scene',
+                filename_prefix: 'tauritavern_ig_edit',
             },
         },
     };
@@ -2221,7 +2218,7 @@ function init() {
         registerChatHook();
     });
     obs.observe(document.body, { childList: true, subtree: true });
-    console.log('[CharGram / ComfyUI Ref Picker] Loaded v2.0.3.');
+    console.log('[CharGram / ComfyUI Ref Picker] Loaded v2.0.4.');
 }
 
 if (document.readyState === 'loading') {
