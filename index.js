@@ -658,21 +658,16 @@ async function generateImagePrompt({ ideaText = '', expression = '', genMode = '
 
     const sceneSource = ideaText.trim() || getLastCharMessage() || 'standing casually in a sunlit room, smiling softly at the camera';
 
-    const sys = `You write photographic image-edit prompts strictly in ENGLISH for Qwen-Image-2.1 (with reference image conditioning).
-NEVER mention age, numbers of years, "young", "teen", ethnicity, skin tone, face shape, eye color, nose, lips, hair color/style, or describe/alter her glasses. Output ONLY the final English prompt.`;
+    const sys = `You write clear, direct image-edit prompts in ENGLISH for Qwen-Image-2.1.
+Never mention age, numbers of years, ethnicity, skin tone, face shape, eye color, nose, lips, hair, or describe/alter her glasses. Output ONLY the prompt.`;
 
-    const user = `Convert the scene below into ONE vivid, concrete photographic prompt strictly in ENGLISH (translate if needed).
+    const user = `Write ONE vivid image-edit prompt strictly in ENGLISH based on this scene:
+"${sceneSource}"
 
-Follow this exact style:
-"Place the woman from ${refsTag} [exact pose, action, body position, hand placement, and gaze in the scene], [expression]. She is wearing [situation-appropriate outfit]. [Detailed setting/background, camera framing (waist-up or medium shot), lighting direction, shadows]. Natural skin texture, realistic hair strands, shot on a 35mm lens with shallow depth of field and subtle film grain. Keep her face, glasses, hair, and identity identical to ${refsTag}."
+Use this exact structure:
+"Change the background, lighting, pose, and outfit completely: place the woman from ${refsTag} [exact pose, action, hand placement, and ${expression || 'natural facial expression'}], wearing [new outfit fitting the scene]. [New location/background details, waist-up framing, lighting]. Natural skin texture, 35mm candid photo. Keep her face, glasses, hair, and identity identical to ${refsTag}."
 
-Rules:
-- ${expHint}
-- Make sure the pose, action, outfit, lighting, and background match the scene below completely (do NOT keep the old background or old outfit from the reference photo).
-- Do NOT include dialogue, quotes, markdown, or buzzwords like "8k" / "masterpiece".
-
-Scene:
-${sceneSource}`;
+Output ONLY the English prompt.`;
 
     try {
         const raw = await callLLM(sys, user, 320);
@@ -2218,7 +2213,7 @@ function init() {
         registerChatHook();
     });
     obs.observe(document.body, { childList: true, subtree: true });
-    console.log('[CharGram / ComfyUI Ref Picker] Loaded v2.0.4.');
+    console.log('[CharGram / ComfyUI Ref Picker] Loaded v3.0.0.');
 }
 
 if (document.readyState === 'loading') {
