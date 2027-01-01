@@ -383,11 +383,12 @@ async function generateDetailedPromptFromChat(onStatus = () => {}) {
     const instruction =
         `Based on the latest chat message below, write ONE fresh, highly detailed photographic image generation prompt strictly in ENGLISH (if the message is in another language, translate and adapt everything into natural English).
 Requirements:
-- Describe the action and body language in concrete detail: exact pose, movement, posture, hand placement, head tilt, facial expression, gaze direction, and interaction with surroundings/objects.
-- Choose clothing that naturally fits the current situation, location, and mood of the scene (do NOT lock or blindly copy the outfit from the reference photo unless the scene matches it).
-- Describe camera framing (close-up, waist-up, or medium shot so the face stays clear), lens feel, lighting direction, shadows, background details, and natural skin texture.
+- Refer to the subject ONLY as "the person from the reference image" — NEVER mention or guess age, ethnicity, nationality, skin tone, face shape, eye color, nose, lips, hair color, hairstyle, or any physical facial features, because those must come strictly from the reference image without modification.
+- Describe the action and body language in concrete detail: exact pose, movement, posture, hand placement, head tilt, facial expression (emotion/gaze only, not facial features), and interaction with surroundings/objects.
+- Choose clothing that naturally fits the current situation, location, and mood of the scene (do NOT lock or copy the outfit from the reference photo unless the scene matches it).
+- Describe camera framing (close-up, waist-up, or medium shot), lens feel, lighting direction, shadows, and background details.
 - Do NOT copy dialogue verbatim, do NOT use buzzwords like "8k" or "masterpiece", and do NOT add commentary or quotes.
-- Output ONLY the English prompt, ending with: "Keep the character's exact face, facial features, hair, and identity identical to the reference image while adapting clothing and pose naturally to the scene."
+- Output ONLY the English prompt, ending with: "Keep the exact face, facial features, hair, and identity identical to the reference image without altering how they look."
 
 Latest message:
 ${last || '(beginning of scene)'}`;
@@ -727,11 +728,11 @@ async function openPickerModal() {
             <div class="crp-body">
                 <div>
                     <div class="crp-row" style="justify-content:space-between; margin-bottom:6px;">
-                        <span class="crp-label" style="margin:0;">1. Select up to ${MAX_REFS} reference images (click to toggle, click <b>Edit</b> to lasso / crop / resize)</span>
+                        <span class="crp-label" style="margin:0;">Tap any photo to generate immediately (click <b>Edit</b> to lasso / crop / resize first)</span>
                         <div class="crp-row">
                             <input type="file" id="crp-file-input" accept="image/*" multiple style="display:none;" />
                             <button type="button" class="crp-btn" id="crp-add-btn">+ Add Images</button>
-                            <button type="button" class="crp-btn" id="crp-clear-sel-btn">Clear Selection</button>
+                            <button type="button" class="crp-btn crp-btn-danger" id="crp-cancel-gen-btn" style="display:none;">Cancel</button>
                         </div>
                     </div>
                     <div class="crp-gallery" id="crp-gallery"></div>
@@ -739,53 +740,8 @@ async function openPickerModal() {
 
                 <div id="crp-editor-slot"></div>
 
-                <div>
-                    <div class="crp-row" style="justify-content:space-between; margin-bottom:4px;">
-                        <span class="crp-label" style="margin:0;">2. Edit / Scene Prompt</span>
-                        <div class="crp-row">
-                            <button type="button" class="crp-btn" id="crp-ai-prompt-btn">AI Prompt from Chat</button>
-                            <button type="button" class="crp-btn" id="crp-use-last-btn">Use Last Message</button>
-                        </div>
-                    </div>
-                    <textarea class="crp-textarea" id="crp-prompt-input" placeholder="Describe the scene, lighting, pose, outfit..."></textarea>
-                </div>
-
-                <div class="crp-row">
-                    <div style="flex:2; min-width:220px;">
-                        <span class="crp-label">ComfyUI URL</span>
-                        <input class="crp-input" id="crp-url-input" placeholder="https://your-tunnel.trycloudflare.com" style="width:100%;" value="${settings.comfyUrl}" />
-                    </div>
-                    <div style="width:88px;">
-                        <span class="crp-label">Steps</span>
-                        <input class="crp-input" id="crp-steps-input" type="number" min="4" max="40" style="width:100%;" value="${settings.steps}" />
-                    </div>
-                    <div style="width:110px;">
-                        <span class="crp-label">Resolution</span>
-                        <select class="crp-select" id="crp-res-input" style="width:100%;">
-                            <option value="768" ${settings.resolution == 768 ? 'selected' : ''}>768 px</option>
-                            <option value="1024" ${settings.resolution == 1024 ? 'selected' : ''}>1024 px</option>
-                            <option value="1280" ${settings.resolution == 1280 ? 'selected' : ''}>1280 px</option>
-                        </select>
-                    </div>
-                    <label class="crp-row" style="font-size:12px; color:#c8d0df; margin-top:16px; cursor:pointer;">
-                        <input type="checkbox" id="crp-instant-click" ${settings.instantOnClick ? 'checked' : ''} />
-                        1-tap generate on photo click
-                    </label>
-                    <label class="crp-row" style="font-size:12px; color:#c8d0df; margin-top:16px; cursor:pointer;">
-                        <input type="checkbox" id="crp-send-chat" ${settings.sendToChat ? 'checked' : ''} />
-                        Insert in chat
-                    </label>
-                </div>
-
-                <div class="crp-status" id="crp-status">Ready. Pick 1–${MAX_REFS} reference image(s) and click Generate.</div>
+                <div class="crp-status" id="crp-status">Ready. Tap any image to generate immediately.</div>
                 <div class="crp-preview" id="crp-preview"></div>
-            </div>
-            <div class="crp-footer">
-                <span style="font-size:11px; color:#8b95a7;" id="crp-sel-summary">0 selected</span>
-                <div class="crp-row">
-                    <button type="button" class="crp-btn crp-btn-danger" id="crp-cancel-gen-btn" style="display:none;">Cancel</button>
-                    <button type="button" class="crp-btn crp-btn-primary" id="crp-generate-btn">Generate Image</button>
-                </div>
             </div>
         </div>
     `;
@@ -794,19 +750,9 @@ async function openPickerModal() {
     const gallery = backdrop.querySelector('#crp-gallery');
     const editorSlot = backdrop.querySelector('#crp-editor-slot');
     const fileInput = backdrop.querySelector('#crp-file-input');
-    const promptInput = backdrop.querySelector('#crp-prompt-input');
-    const urlInput = backdrop.querySelector('#crp-url-input');
-    const stepsInput = backdrop.querySelector('#crp-steps-input');
-    const resInput = backdrop.querySelector('#crp-res-input');
-    const sendChatChk = backdrop.querySelector('#crp-send-chat');
-    const instantClickChk = backdrop.querySelector('#crp-instant-click');
     const statusEl = backdrop.querySelector('#crp-status');
     const previewEl = backdrop.querySelector('#crp-preview');
-    const selSummary = backdrop.querySelector('#crp-sel-summary');
-    const genBtn = backdrop.querySelector('#crp-generate-btn');
     const cancelGenBtn = backdrop.querySelector('#crp-cancel-gen-btn');
-
-    promptInput.value = settings.defaultPrompt;
 
     function setStatus(msg, cls = '') {
         statusEl.textContent = msg;
@@ -820,7 +766,6 @@ async function openPickerModal() {
 
     function renderGallery() {
         gallery.innerHTML = '';
-        selSummary.textContent = `${state.selectedIds.length} / ${MAX_REFS} selected`;
         settings.selectedIds = [...state.selectedIds];
         saveSettings();
         if (!state.library.length) {
@@ -834,7 +779,6 @@ async function openPickerModal() {
             const thumbSrc = state.editedDataUrls[item.id] || item.dataUrl;
             card.innerHTML = `
                 <img src="${thumbSrc}" alt="${item.name || 'ref'}" />
-                ${selIdx >= 0 ? `<span class="crp-thumb-badge">${selIdx + 1}</span>` : ''}
                 <div class="crp-thumb-actions">
                     <button type="button" class="crp-thumb-mini edit" title="Lasso / Crop / Resize">Edit</button>
                     <button type="button" class="crp-thumb-mini del" title="Delete">&times;</button>
@@ -842,52 +786,25 @@ async function openPickerModal() {
             `;
             card.addEventListener('click', async (e) => {
                 if (e.target.closest('.crp-thumb-mini')) return;
-                if (instantClickChk.checked) {
-                    // 1-tap mode: select just this photo, generate fresh English prompt via LLM, and run immediately
-                    state.selectedIds = [item.id];
-                    renderGallery();
-                    settings.instantOnClick = true;
-                    settings.comfyUrl = normalizeBaseUrl(urlInput.value);
-                    settings.steps = Number(stepsInput.value) || 8;
-                    settings.resolution = Number(resInput.value) || 1024;
-                    settings.sendToChat = sendChatChk.checked;
-                    saveSettings();
-                    if (!settings.comfyUrl) {
-                        setStatus('Enter your ComfyUI URL first.', 'err');
-                        return;
-                    }
-                    genBtn.disabled = true;
-                    cancelGenBtn.style.display = 'inline-flex';
-                    previewEl.innerHTML = '';
-                    try {
-                        setStatus('Asking chat LLM to write a fresh English prompt...');
-                        const aiPrompt = await generateDetailedPromptFromChat(setStatus);
-                        promptInput.value = aiPrompt;
-                        const { outDataUrl, uploadedNames } = await runGenerationPipeline(aiPrompt, (s) => setStatus(s));
-                        previewEl.innerHTML = `
-                            <img src="${outDataUrl}" alt="Generated result" />
-                            <div class="crp-row" style="justify-content:center; margin-top:8px;">
-                                <a class="crp-btn" href="${outDataUrl}" download="comfy_ref_${Date.now()}.png">Download Image</a>
-                            </div>
-                        `;
-                        setStatus(`Done! Used ref: ${uploadedNames.join(', ')}`, 'ok');
-                    } catch (err) {
-                        setStatus(String(err?.message || err), 'err');
-                    } finally {
-                        genBtn.disabled = false;
-                        cancelGenBtn.style.display = 'none';
-                    }
+                if (!normalizeBaseUrl(settings.comfyUrl)) {
+                    setStatus('Set your ComfyUI URL in Extensions → ComfyUI Ref Picker → Settings first.', 'err');
                     return;
                 }
-                const idx = state.selectedIds.indexOf(item.id);
-                if (idx >= 0) {
-                    state.selectedIds.splice(idx, 1);
-                } else if (state.selectedIds.length < MAX_REFS) {
-                    state.selectedIds.push(item.id);
-                } else {
-                    setStatus(`Maximum ${MAX_REFS} reference images selected. Click one to deselect first.`, 'err');
-                }
+                state.selectedIds = [item.id];
                 renderGallery();
+                cancelGenBtn.style.display = 'inline-flex';
+                previewEl.innerHTML = '';
+                try {
+                    setStatus('Asking chat LLM to write a fresh English prompt...');
+                    const aiPrompt = await generateDetailedPromptFromChat(setStatus);
+                    const { outDataUrl, uploadedNames } = await runGenerationPipeline(aiPrompt, (s) => setStatus(s));
+                    previewEl.innerHTML = `<img src="${outDataUrl}" alt="Generated result" />`;
+                    setStatus(`Done! Used ref: ${uploadedNames.join(', ')}`, 'ok');
+                } catch (err) {
+                    setStatus(String(err?.message || err), 'err');
+                } finally {
+                    cancelGenBtn.style.display = 'none';
+                }
             });
             card.querySelector('.edit').addEventListener('click', (e) => {
                 e.stopPropagation();
@@ -957,104 +874,9 @@ async function openPickerModal() {
         setStatus(`Added ${files.length} image(s) to your library.`, 'ok');
     });
 
-    backdrop.querySelector('#crp-clear-sel-btn').addEventListener('click', () => {
-        state.selectedIds = [];
-        renderGallery();
-    });
-
-    backdrop.querySelector('#crp-use-last-btn').addEventListener('click', () => {
-        const last = getLastChatText();
-        if (!last) {
-            setStatus('No chat message found yet.', 'err');
-            return;
-        }
-        promptInput.value = `${last}\n\nKeep the character's face, hair, and identity identical to the reference image.`;
-        setStatus('Loaded last chat message into the prompt box.');
-    });
-
-    instantClickChk.addEventListener('change', () => {
-        settings.instantOnClick = instantClickChk.checked;
-        saveSettings();
-    });
-
-    backdrop.querySelector('#crp-ai-prompt-btn').addEventListener('click', async () => {
-        setStatus('Asking your chat LLM to write a fresh English prompt...');
-        const p = await generateDetailedPromptFromChat(setStatus);
-        promptInput.value = p;
-        setStatus('Detailed English prompt ready! Click Generate Image.', 'ok');
-    });
-
     cancelGenBtn.addEventListener('click', () => {
         state.activePollAbort = true;
         setStatus('Cancelling...', '');
-    });
-
-    genBtn.addEventListener('click', async () => {
-        if (!state.selectedIds.length) {
-            setStatus('Please select at least 1 reference image first.', 'err');
-            return;
-        }
-        const baseUrl = normalizeBaseUrl(urlInput.value);
-        if (!baseUrl) {
-            setStatus('Enter your ComfyUI URL first.', 'err');
-            return;
-        }
-        const promptText = promptInput.value.trim();
-        if (!promptText) {
-            setStatus('Enter a prompt first.', 'err');
-            return;
-        }
-
-        // Save user's latest settings
-        settings.comfyUrl = baseUrl;
-        settings.steps = Number(stepsInput.value) || 8;
-        settings.resolution = Number(resInput.value) || 1024;
-        settings.defaultPrompt = promptText;
-        settings.sendToChat = sendChatChk.checked;
-        saveSettings();
-
-        genBtn.disabled = true;
-        cancelGenBtn.style.display = 'inline-flex';
-        previewEl.innerHTML = '';
-
-        try {
-            const uploadedNames = [];
-            for (let i = 0; i < state.selectedIds.length; i++) {
-                const id = state.selectedIds[i];
-                const item = state.library.find((x) => x.id === id);
-                if (!item) continue;
-                setStatus(`Uploading reference ${i + 1}/${state.selectedIds.length} to ComfyUI...`);
-                const dataUrl = state.editedDataUrls[id] || item.dataUrl;
-                const blob = dataUrlToBlob(dataUrl);
-                const remoteName = `tt_ref_${i + 1}_${Date.now()}.png`;
-                const savedName = await uploadImageToComfy(baseUrl, blob, remoteName);
-                uploadedNames.push(savedName);
-            }
-
-            setStatus('Sending workflow to ComfyUI...');
-            const workflow = buildWorkflow(uploadedNames, promptText, settings);
-            const outBlob = await queueAndWait(baseUrl, workflow, (s) => setStatus(s));
-            const outDataUrl = await blobToDataUrl(outBlob);
-
-            previewEl.innerHTML = `
-                <img src="${outDataUrl}" alt="Generated result" />
-                <div class="crp-row" style="justify-content:center; margin-top:8px;">
-                    <a class="crp-btn" href="${outDataUrl}" download="comfy_ref_${Date.now()}.png">Download Image</a>
-                </div>
-            `;
-
-            if (sendChatChk.checked) {
-                const ok = await insertImageIntoChat(outDataUrl);
-                setStatus(ok ? 'Done! Image inserted into chat.' : 'Done! (Open a chat to insert automatically.)', 'ok');
-            } else {
-                setStatus('Done! Image ready above.', 'ok');
-            }
-        } catch (err) {
-            setStatus(String(err?.message || err), 'err');
-        } finally {
-            genBtn.disabled = false;
-            cancelGenBtn.style.display = 'none';
-        }
     });
 }
 
@@ -1273,7 +1095,7 @@ function init() {
         registerChatHook();
     });
     obs.observe(document.body, { childList: true, subtree: true });
-    console.log('[ComfyUI Ref Picker] Loaded v1.3.1.');
+    console.log('[ComfyUI Ref Picker] Loaded v1.4.0.');
 }
 
 if (document.readyState === 'loading') {
