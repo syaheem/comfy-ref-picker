@@ -381,7 +381,16 @@ async function generateDetailedPromptFromChat(onStatus = () => {}) {
     }
 
     const instruction =
-        `Based on the latest chat message below, write ONE fresh, detailed photographic image generation prompt strictly in ENGLISH (if the message is in another language, translate the scene details into natural English). Describe the character's pose, facial expression, clothing, camera framing, lighting, setting, and mood. Do NOT copy dialogue verbatim, do NOT use buzzwords like "8k" or "masterpiece", and do NOT include commentary. Output ONLY the English prompt, ending with: "Keep the character's face, hair, and identity identical to the reference image."\n\nLatest message:\n${last || '(beginning of scene)'}`;
+        `Based on the latest chat message below, write ONE fresh, highly detailed photographic image generation prompt strictly in ENGLISH (if the message is in another language, translate and adapt everything into natural English).
+Requirements:
+- Describe the action and body language in concrete detail: exact pose, movement, posture, hand placement, head tilt, facial expression, gaze direction, and interaction with surroundings/objects.
+- Choose clothing that naturally fits the current situation, location, and mood of the scene (do NOT lock or blindly copy the outfit from the reference photo unless the scene matches it).
+- Describe camera framing (close-up, waist-up, or medium shot so the face stays clear), lens feel, lighting direction, shadows, background details, and natural skin texture.
+- Do NOT copy dialogue verbatim, do NOT use buzzwords like "8k" or "masterpiece", and do NOT add commentary or quotes.
+- Output ONLY the English prompt, ending with: "Keep the character's exact face, facial features, hair, and identity identical to the reference image while adapting clothing and pose naturally to the scene."
+
+Latest message:
+${last || '(beginning of scene)'}`;
 
     const attempts = [
         () => ctx.generateQuietPrompt({ quietPrompt: instruction, skipWIAN: true, quietToLoud: false }),
@@ -1154,7 +1163,7 @@ function init() {
         registerChatHook();
     });
     obs.observe(document.body, { childList: true, subtree: true });
-    console.log('[ComfyUI Ref Picker] Loaded v1.2.0.');
+    console.log('[ComfyUI Ref Picker] Loaded v1.2.1.');
 }
 
 if (document.readyState === 'loading') {
