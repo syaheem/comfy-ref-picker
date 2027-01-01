@@ -1058,6 +1058,71 @@ async function openPickerModal() {
 }
 
 // --- Settings drawer & Wand button registration ---
+async function triggerInstantFromId(itemId, statusCb = () => {}) {
+    const settings = getSettings();
+    const baseUrl = normalizeBaseUrl(settings.comfyUrl);
+    if (!baseUrl) {
+        const msg = 'Set your ComfyUI URL inside Settings first.';
+        statusCb(msg, 'err');
+        window.toastr?.error?.(msg, 'ComfyUI Ref Picker');
+        return;
+    }
+    state.selectedIds = [itemId];
+    settings.selectedIds = [itemId];
+    saveSettings();
+
+    if (isAutoGenerating) return;
+    isAutoGenerating = true;
+    try {
+        statusCb('Creating detailed English prompt...', '');
+        window.toastr?.info?.('Creating prompt & generating image...', 'ComfyUI Ref Picker');
+        const aiPrompt = await generateDetailedPromptFromChat(statusCb);
+        const outDataUrl = await runGenerationPipeline(aiPrompt, (s) => statusCb(s, ''));
+        statusCb('Done! Image added to chat.', 'ok');
+        window.toastr?.success?.('Image added to chat!', 'ComfyUI Ref Picker');
+        return outDataUrl;
+    } catch (err) {
+        const em = String(err?.message || err);
+        statusCb(em, 'err');
+        window.toastr?.error?.(em, 'ComfyUI Ref Picker');
+    } finally {
+        isAutoGenerating = false;
+    }
+}
+
+async function renderDrawerGallery(wrap) {
+    const grid = wrap.querySelector('#crp-drawer-gallery');
+    const status = wrap.querySelector('#crp-drawer-status');
+    if (!grid) return;
+
+    state.library = await dbLoadAll();
+    const settings = getSettings();
+    const setStatus = (msg, cls = '') => {
+        if (!status) return;
+        status.textContent = msg;
+        status.className = `crp-status ${cls}`.trim();
+    };
+
+    grid.innerHTML = '';
+    if (!state.library.length) {
+        grid.innerHTML = `<div class="crp-empty">Tap <b>Settings → + Add Images</b> below to add your photos.</div>`;
+        return;
+    }
+
+    state.library.forEach((item) => {
+        const isSel = (settings.selectedIds || []).includes(item.id);
+        const card = document.createElement('div');
+        card.className = `crp-thumb ${isSel ? 'selected' : ''}`;
+        const src = state.editedDataUrls[item.id] || item.dataUrl;
+        card.innerHTML = `<img src="${src}" alt="${item.name || 'ref'}" />`;
+        card.addEventListener('click', async () => {
+            await triggerInstantFromId(item.id, setStatus);
+            renderDrawerGallery(wrap);
+        });
+        grid.appendChild(card);
+    });
+}
+
 function addExtensionSettingsPanel() {
     if (document.getElementById('crp-settings-container')) return;
     const target = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings');
@@ -1074,32 +1139,59 @@ function addExtensionSettingsPanel() {
         </div>
         <div class="inline-drawer-content">
             <div class="crp-settings-box">
-                <button type="button" class="menu_button" id="crp-open-picker-btn">
-                    <i class="fa-solid fa-crop-simple"></i> Open Ref Image Picker & Generate
-                </button>
-                <label class="crp-label">Default ComfyUI URL
-                    <input class="text_pole" id="crp-set-url" placeholder="https://your-tunnel.trycloudflare.com" value="${settings.comfyUrl}" />
-                </label>
-                <div class="crp-row">
-                    <label class="crp-label">Steps
-                        <input class="text_pole" id="crp-set-steps" type="number" min="4" max="40" value="${settings.steps}" style="width:80px;" />
-                    </label>
-                    <label class="crp-label">Resolution
-                        <input class="text_pole" id="crp-set-res" type="number" min="512" max="1536" step="64" value="${settings.resolution}" style="width:95px;" />
-                    </label>
-                </div>
-                <label class="crp-row" style="font-size:12px; cursor:pointer;">
-                    <input type="checkbox" id="crp-set-auto" ${settings.autoOnReply ? 'checked' : ''} />
-                    Auto-generate image after every AI reply (uses selected refs)
-                </label>
-                <label class="crp-row" style="font-size:12px; cursor:pointer;">
-                    <input type="checkbox" id="crp-set-auto-expand" ${settings.autoExpandPrompt ? 'checked' : ''} />
-                    Ask chat LLM (Gemma) to write detailed prompt automatically
-                </label>
+                <div class="crp-gallery" id="crp-drawer-gallery"></div>
+                <div class="crp-status" id="crp-drawer-status">Tap any image to generate immediately.</div>
+                <details style="margin-top:4px;">
+                    <summary style="cursor:pointer; font-size:12px; color:#a9b2c3;">Settings & Manage Images</summary>
+                    <div class="crp-settings-box" style="margin-top:6px;">
+                        <div class="crp-row">
+                            <input type="file" id="crp-drawer-file" accept="image/*" multiple style="display:none;" />
+                            <button type="button" class="menu_button" id="crp-drawer-add-btn">+ Add Images</button>
+                            <button type="button" class="menu_button" id="crp-open-picker-btn">Lasso / Crop / Edit</button>
+                        </div>
+                        <label class="crp-label">ComfyUI URL
+                            <input class="text_pole" id="crp-set-url" placeholder="https://your-tunnel.trycloudflare.com" value="${settings.comfyUrl}" />
+                        </label>
+                        <div class="crp-row">
+                            <label class="crp-label">Steps
+                                <input class="text_pole" id="crp-set-steps" type="number" min="4" max="40" value="${settings.steps}" style="width:80px;" />
+                            </label>
+                            <label class="crp-label">Resolution
+                                <input class="text_pole" id="crp-set-res" type="number" min="512" max="1536" step="64" value="${settings.resolution}" style="width:95px;" />
+                            </label>
+                        </div>
+                        <label class="crp-row" style="font-size:12px; cursor:pointer;">
+                            <input type="checkbox" id="crp-set-auto" ${settings.autoOnReply ? 'checked' : ''} />
+                            Auto-generate after every AI reply
+                        </label>
+                        <label class="crp-row" style="font-size:12px; cursor:pointer;">
+                            <input type="checkbox" id="crp-set-auto-expand" ${settings.autoExpandPrompt ? 'checked' : ''} />
+                            Write detailed English prompt via chat LLM
+                        </label>
+                    </div>
+                </details>
             </div>
         </div>
     `;
     target.appendChild(wrap);
+
+    const drawerFile = wrap.querySelector('#crp-drawer-file');
+    wrap.querySelector('#crp-drawer-add-btn').addEventListener('click', () => drawerFile.click());
+    drawerFile.addEventListener('change', async () => {
+        const files = Array.from(drawerFile.files || []);
+        for (const f of files) {
+            const dataUrl = await fileToDataUrl(f);
+            const rec = {
+                id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+                name: f.name,
+                dataUrl,
+                createdAt: Date.now(),
+            };
+            await dbPut(rec);
+        }
+        drawerFile.value = '';
+        await renderDrawerGallery(wrap);
+    });
 
     wrap.querySelector('#crp-open-picker-btn').addEventListener('click', openPickerModal);
     wrap.querySelector('#crp-set-url').addEventListener('change', (e) => {
@@ -1122,6 +1214,8 @@ function addExtensionSettingsPanel() {
         settings.autoExpandPrompt = e.target.checked;
         saveSettings();
     });
+
+    renderDrawerGallery(wrap);
 }
 
 function addWandMenuButton() {
@@ -1163,7 +1257,7 @@ function init() {
         registerChatHook();
     });
     obs.observe(document.body, { childList: true, subtree: true });
-    console.log('[ComfyUI Ref Picker] Loaded v1.2.1.');
+    console.log('[ComfyUI Ref Picker] Loaded v1.3.0.');
 }
 
 if (document.readyState === 'loading') {
