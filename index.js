@@ -656,19 +656,26 @@ async function generateImagePrompt({ ideaText = '', expression = '', genMode = '
     const refsTag = refCount > 1 ? 'the reference images' : 'the reference image';
     const expHint = expression ? `Expression: ${expression}.` : 'Show a clear, natural facial expression matching the emotion of the moment.';
 
-    // Use the last 1-2 real text messages so the prompt actually captures what is happening right now
-    const recentChat = getLastChatSnippet(2);
+    // Use the last 3 real text messages so the prompt has full context of what is happening right now
+    const recentChat = getLastChatSnippet(3);
     const sceneSource = ideaText.trim() || recentChat || 'standing casually in a sunlit room, smiling softly at the camera';
+
+    const lockLine = `Keep her exact face, glasses, hair, and identity identical to ${refsTag}.`;
+    const ensureLock = (txt) => {
+        const s = stripAgeMentions(String(txt || '').replace(/^["'`]+|["'`]+$/g, '').trim());
+        if (!s) return '';
+        return /keep her exact face/i.test(s) ? s : `${s} ${lockLine}`;
+    };
 
     const sys = `You convert the latest chat moment into a single concrete, vivid image-edit prompt strictly in ENGLISH for Qwen-Image-2.1.
 Never mention age, numbers of years, "young", "teen", ethnicity, skin tone, face shape, eye color, nose, lips, hair color/style, or describe/change her glasses. Output ONLY the final English prompt.`;
 
-    const user = `Look at this latest moment (last 1-2 messages) and write ONE natural, vivid English photographic prompt showing what is happening visually right now:
+    const user = `Look at the last 3 chat messages below and write ONE natural, vivid English photographic prompt showing what is happening visually right now:
 
 ${sceneSource}
 
 Follow this exact structure:
-"Change the background, lighting, pose, and outfit completely: place the woman from ${refsTag} [specific physical action, pose, body angle, hand placement, and gaze direction happening in this moment], [expression]. She is wearing [natural outfit that fits this exact situation]. [Specific setting/location details, props/objects involved, waist-up or medium camera framing, lighting direction and shadows]. Natural skin texture, shot on a 35mm lens with shallow depth of field and subtle film grain. Keep her exact face, glasses, hair, and identity identical to ${refsTag}."
+"Change the background, lighting, pose, and outfit completely: place the woman from ${refsTag} [specific physical action, pose, body angle, hand placement, and gaze direction happening in this moment], [expression]. She is wearing [natural outfit that fits this exact situation]. [Specific setting/location details, props/objects involved, waist-up or medium camera framing, lighting direction and shadows]. Natural skin texture, shot on a 35mm lens with shallow depth of field and subtle film grain. ${lockLine}"
 
 Rules:
 - ${expHint}
@@ -678,7 +685,7 @@ Rules:
 
     try {
         const raw = await callLLM(sys, user, 320);
-        const cleaned = stripAgeMentions(raw.replace(/^["'`]+|["'`]+$/g, '').trim());
+        const cleaned = ensureLock(raw);
         if (cleaned.length > 20) return cleaned;
     } catch (err) {
         state.lastError = err.message;
@@ -686,8 +693,8 @@ Rules:
     }
 
     const fallbackExp = expression ? `with a ${expression}` : 'with a natural expression matching the moment';
-    return stripAgeMentions(
-        `Place the woman from ${refsTag} in this scene: ${sceneSource}, ${fallbackExp}. She is dressed naturally for the situation, with realistic lighting and a detailed new background, framed from the waist up. Natural skin texture, shot on a 35mm lens with shallow depth of field. Keep her face, glasses, hair, and identity identical to ${refsTag}.`
+    return ensureLock(
+        `Change the background, lighting, pose, and outfit completely: place the woman from ${refsTag} in this scene: ${sceneSource}, ${fallbackExp}. She is dressed naturally for the situation, with realistic lighting and a detailed new background, framed from the waist up. Natural skin texture, shot on a 35mm lens with shallow depth of field.`
     );
 }
 
@@ -1075,7 +1082,7 @@ async function openChatImageModal() {
         genBtn.disabled = true;
         genBtn.textContent = 'Generating...';
         try {
-            setStatus('Writing prompt from the last 1–2 chat messages...');
+            setStatus('Writing prompt from the last 3 chat messages...');
             const prompt = await generateImagePrompt({
                 ideaText: '',
                 expression: '',
@@ -2355,7 +2362,7 @@ function init() {
         registerChatHook();
     });
     obs.observe(document.body, { childList: true, subtree: true });
-    console.log('[CharGram / ComfyUI Ref Picker] Loaded v3.1.0.');
+    console.log('[CharGram / ComfyUI Ref Picker] Loaded v3.1.1.');
 }
 
 if (document.readyState === 'loading') {
