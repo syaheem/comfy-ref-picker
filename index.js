@@ -746,9 +746,11 @@ async function generatePostBundleWithGemma(customDirection = '') {
         ? `Write a lyrical, reflective **prose** caption (3–5 evocative natural sentences in ${info.name}'s inner voice, weaving in her persona, lore/background, feelings, and the current scenario; no hashtags unless subtle).`
         : `Write a short, casual **story-style** Instagram caption (1–2 punchy sentences in ${info.name}'s authentic voice, reflecting her persona and current mood, plus optional 1–3 relevant hashtags).`;
 
+    const voiceRule = `Write the "caption" in ${info.name}'s exact natural language, slang, dialect, and speech style defined by her lorebooks and character persona (for example, Manglish, Malay-English mix, Singlish, or whatever dialect/ethnicity her card uses — match it naturally without forcing stereotypes). Keep "idea" and "expression" strictly in ENGLISH for image generation.`;
+
     const sys = `You manage ${info.name}'s Instagram account. Ground everything in her persona, lorebooks, and current scenario. Return ONLY valid JSON (no markdown, no explanation) with keys:
 - "idea": concrete visual scene idea in ENGLISH for a realistic photo (pose, expression, outfit, location, lighting; NO age or facial feature descriptions).
-- "caption": ${captionRule}
+- "caption": ${captionRule} ${voiceRule}
 - "location": short realistic location label (2-4 words).
 - "format": either "post" or "story".
 - "expression": short exact facial expression description in English.`;
@@ -776,7 +778,7 @@ async function generateStatusNoteWithGemma() {
     const info = getCharInfo();
     const loreCtx = getCharacterLoreContext(500);
     const snippet = getLastChatSnippet(3);
-    const sys = `You write a very short Instagram Note status bubble (max 55 characters, natural casual tone, 0-1 emoji) in ${info.name}'s authentic voice grounded in her persona and lore. Output ONLY the note text, no quotes.`;
+    const sys = `You write a very short Instagram Note status bubble (max 55 characters, natural casual tone, 0-1 emoji) in ${info.name}'s exact natural language, dialect, and speech style from her persona and lorebooks (e.g., Manglish/slang if her card uses it). Output ONLY the note text, no quotes.`;
     const user = `${loreCtx ? `Persona/Lore:\n${loreCtx}\n\n` : ''}Current vibe:\n${snippet || '(chill everyday mood)'}`;
     const raw = await callLLM(sys, user, 80);
     return String(raw || '').replace(/^["'`]+|["'`]+$/g, '').trim().slice(0, 60);
@@ -785,7 +787,7 @@ async function generateStatusNoteWithGemma() {
 async function generateBioWithGemma() {
     const info = getCharInfo();
     const loreCtx = getCharacterLoreContext(700);
-    const sys = `Write a short, authentic Instagram bio (1-2 short lines, max 120 chars) for ${info.name} based on her persona and lorebook. Output ONLY the bio.`;
+    const sys = `Write a short, authentic Instagram bio (1-2 short lines, max 120 chars) for ${info.name} in her natural language, dialect, and voice from her persona and lorebooks (e.g., Manglish/slang if her card uses it). Output ONLY the bio.`;
     const raw = await callLLM(sys, `Character: ${info.name}\n${loreCtx ? `${loreCtx}\n` : ''}Recent context:\n${getLastChatSnippet(2) || '(everyday lifestyle)'}`, 120);
     return String(raw || '').replace(/^["'`]+|["'`]+$/g, '').trim().slice(0, 150);
 }
@@ -793,7 +795,7 @@ async function generateBioWithGemma() {
 async function generateAiCommentsForPost(post, userComment = '') {
     const info = getCharInfo();
     const loreCtx = getCharacterLoreContext(800);
-    const sys = `Generate realistic Instagram comments strictly as a JSON object: {"comments": [{"author": "handle", "text": "comment"}]}. Base the tone, references, and relationships on the character's persona and lorebooks. Keep comments short, casual, and authentic.`;
+    const sys = `Generate realistic Instagram comments strictly as a JSON object: {"comments": [{"author": "handle", "text": "comment"}]}. Match the exact natural language, dialect, slang, and cultural vibe of the character's persona and lorebooks (e.g., Manglish/local slang if her card uses it). Keep comments short, casual, and authentic.`;
     const user = userComment
         ? `${loreCtx ? `Persona & Lore:\n${loreCtx}\n\n` : ''}${info.name} (@${info.handle}) posted a photo with caption: "${post.caption}".\nA follower commented: "${userComment}".\nWrite 1 short in-character reply from "${info.handle}" responding directly to that comment.`
         : `${loreCtx ? `Persona & Lore:\n${loreCtx}\n\n` : ''}${info.name} (@${info.handle}) posted a photo at "${post.location || 'nearby'}" with caption: "${post.caption}".\nWrite 2 short, friendly casual comments from acquaintances/friends fitting her lore and world (realistic lowercase handles).`;
@@ -2423,7 +2425,7 @@ function init() {
         registerChatHook();
     });
     obs.observe(document.body, { childList: true, subtree: true });
-    console.log('[CharGram / ComfyUI Ref Picker] Loaded v3.2.0.');
+    console.log('[CharGram / ComfyUI Ref Picker] Loaded v3.2.1.');
 }
 
 if (document.readyState === 'loading') {
