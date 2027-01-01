@@ -654,20 +654,27 @@ function getLastCharMessage() {
 
 async function generateImagePrompt({ ideaText = '', expression = '', genMode = 'edit', refCount = 1 }) {
     const refsTag = refCount > 1 ? 'the reference images' : 'the reference image';
-    const expHint = expression ? `Her facial expression is: ${expression}.` : 'Match her facial expression naturally to the emotion of the moment.';
+    const expHint = expression ? `Expression: ${expression}.` : 'Show a clear, natural facial expression matching the emotion of the moment.';
 
-    const sceneSource = ideaText.trim() || getLastCharMessage() || 'standing casually in a sunlit room, smiling softly at the camera';
+    // Use the last 1-2 real text messages so the prompt actually captures what is happening right now
+    const recentChat = getLastChatSnippet(2);
+    const sceneSource = ideaText.trim() || recentChat || 'standing casually in a sunlit room, smiling softly at the camera';
 
-    const sys = `You write clear, direct image-edit prompts in ENGLISH for Qwen-Image-2.1.
-Never mention age, numbers of years, ethnicity, skin tone, face shape, eye color, nose, lips, hair, or describe/alter her glasses. Output ONLY the prompt.`;
+    const sys = `You convert the latest chat moment into a single concrete, vivid image-edit prompt strictly in ENGLISH for Qwen-Image-2.1.
+Never mention age, numbers of years, "young", "teen", ethnicity, skin tone, face shape, eye color, nose, lips, hair color/style, or describe/change her glasses. Output ONLY the final English prompt.`;
 
-    const user = `Write ONE vivid image-edit prompt strictly in ENGLISH based on this scene:
-"${sceneSource}"
+    const user = `Look at this latest moment (last 1-2 messages) and write ONE natural, vivid English photographic prompt showing what is happening visually right now:
 
-Use this exact structure:
-"Change the background, lighting, pose, and outfit completely: place the woman from ${refsTag} [exact pose, action, hand placement, and ${expression || 'natural facial expression'}], wearing [new outfit fitting the scene]. [New location/background details, waist-up framing, lighting]. Natural skin texture, 35mm candid photo. Keep her face, glasses, hair, and identity identical to ${refsTag}."
+${sceneSource}
 
-Output ONLY the English prompt.`;
+Follow this exact structure:
+"Change the background, lighting, pose, and outfit completely: place the woman from ${refsTag} [specific physical action, pose, body angle, hand placement, and gaze direction happening in this moment], [expression]. She is wearing [natural outfit that fits this exact situation]. [Specific setting/location details, props/objects involved, waist-up or medium camera framing, lighting direction and shadows]. Natural skin texture, shot on a 35mm lens with shallow depth of field and subtle film grain. Keep her exact face, glasses, hair, and identity identical to ${refsTag}."
+
+Rules:
+- ${expHint}
+- Show what is ACTUALLY happening in the moment above (do NOT be vague, do NOT keep the original background or outfit from the reference photo).
+- Translate any non-English text into natural English. No dialogue, quotes, markdown, or buzzwords like "8k" / "masterpiece".
+- Output ONLY the prompt.`;
 
     try {
         const raw = await callLLM(sys, user, 320);
@@ -957,6 +964,149 @@ async function quickGenerateFromChat(statusCb = () => {}) {
     } finally {
         state.isGenerating = false;
     }
+}
+
+async function openChatImageModal() {
+    document.getElementById('crp-modal-backdrop')?.remove();
+    const settings = getSettings();
+    state.library = await dbLoadAllImages();
+    if (!state.selectedIds.length && Array.isArray(settings.selectedIds) && settings.selectedIds.length) {
+        state.selectedIds = settings.selectedIds.filter((id) => state.library.some((x) => x.id === id)).slice(0, MAX_REFS);
+    }
+
+    const bd = document.createElement('div');
+    bd.id = 'crp-modal-backdrop';
+    bd.innerHTML = `
+        <div id="crp-modal">
+            <div class="crp-header">
+                <h3>Generate Image (from Chat)</h3>
+                <button class="crp-close" id="crp-cm-close">&times;</button>
+            </div>
+            <div class="crp-body">
+                <div class="crp-gallery" id="crp-cm-gallery" style="max-height:260px;"></div>
+                <button type="button" class="crp-btn crp-btn-primary" id="crp-cm-gen" style="width:100%; min-height:42px; font-size:14px;">
+                    Generate
+                </button>
+                <div class="crp-status" id="crp-cm-status" style="display:none;"></div>
+                <details id="crp-cm-prompt-wrap" style="${state.studioLastPrompt ? '' : 'display:none;'}">
+                    <summary style="cursor:pointer;font-size:11px;color:#8e8e8e;">Show prompt used</summary>
+                    <div id="crp-cm-prompt-text" style="font-size:11px;color:#dcdcdc;background:#0d0d0d;padding:8px;border-radius:6px;margin-top:4px;white-space:pre-wrap;word-break:break-word;">${escHtml(state.studioLastPrompt || '')}</div>
+                </details>
+                <div class="crp-row-between" style="opacity:0.75;">
+                    <input type="file" id="crp-cm-file" accept="image/*" multiple style="display:none;" />
+                    <button type="button" class="crp-btn crp-btn-sm" id="crp-cm-add">+ Add Photo</button>
+                    <span id="crp-cm-count" style="font-size:11px;color:#a8a8a8;"></span>
+                </div>
+            </div>
+        </div>
+    `;
+    document.body.appendChild(bd);
+
+    const gal = bd.querySelector('#crp-cm-gallery');
+    const genBtn = bd.querySelector('#crp-cm-gen');
+    const statusEl = bd.querySelector('#crp-cm-status');
+    const promptWrap = bd.querySelector('#crp-cm-prompt-wrap');
+    const promptTextEl = bd.querySelector('#crp-cm-prompt-text');
+    const countEl = bd.querySelector('#crp-cm-count');
+    const fileInp = bd.querySelector('#crp-cm-file');
+
+    const setStatus = (msg, cls = '') => {
+        statusEl.style.display = 'block';
+        statusEl.textContent = msg;
+        statusEl.className = `crp-status ${cls}`.trim();
+    };
+
+    const draw = () => {
+        gal.innerHTML = '';
+        countEl.textContent = `${state.selectedIds.length} / ${MAX_REFS} selected`;
+        if (!state.library.length) {
+            gal.innerHTML = `<div class="crp-empty">Tap <b>+ Add Photo</b> below to add reference images.</div>`;
+            return;
+        }
+        state.library.forEach((item) => {
+            const idx = state.selectedIds.indexOf(item.id);
+            const card = document.createElement('div');
+            card.className = `crp-thumb ${idx >= 0 ? 'selected' : ''}`;
+            card.innerHTML = `
+                <img src="${state.editedDataUrls[item.id] || item.dataUrl}" alt="${escHtml(item.name || 'ref')}" />
+                ${idx >= 0 ? `<span class="crp-thumb-badge">${idx + 1}</span>` : ''}
+            `;
+            card.addEventListener('click', () => {
+                const i = state.selectedIds.indexOf(item.id);
+                if (i >= 0) state.selectedIds.splice(i, 1);
+                else if (state.selectedIds.length < MAX_REFS) state.selectedIds.push(item.id);
+                else setStatus(`Max ${MAX_REFS} reference photos selected.`, 'err');
+                settings.selectedIds = [...state.selectedIds];
+                saveSettings();
+                draw();
+            });
+            gal.appendChild(card);
+        });
+    };
+    draw();
+
+    bd.querySelector('#crp-cm-close').addEventListener('click', () => { state.activePollAbort = true; bd.remove(); });
+    bd.addEventListener('click', (e) => { if (e.target === bd) { state.activePollAbort = true; bd.remove(); } });
+    bd.querySelector('#crp-cm-add').addEventListener('click', () => fileInp.click());
+    fileInp.addEventListener('change', async () => {
+        for (const f of Array.from(fileInp.files || [])) {
+            const rec = { id: uid('ref'), name: f.name, dataUrl: await fileToDataUrl(f), createdAt: Date.now() };
+            await dbPutImage(rec);
+            state.library.unshift(rec);
+            if (state.selectedIds.length < MAX_REFS) state.selectedIds.push(rec.id);
+        }
+        settings.selectedIds = [...state.selectedIds];
+        saveSettings();
+        fileInp.value = '';
+        draw();
+    });
+
+    genBtn.addEventListener('click', async () => {
+        if (!state.selectedIds.length) {
+            setStatus('Select at least 1 reference photo first.', 'err');
+            return;
+        }
+        if (!normalizeBaseUrl(settings.comfyUrl)) {
+            setStatus('Set your ComfyUI URL in CharGram → Settings first.', 'err');
+            return;
+        }
+        if (state.isGenerating) return;
+        state.isGenerating = true;
+        genBtn.disabled = true;
+        genBtn.textContent = 'Generating...';
+        try {
+            setStatus('Writing prompt from the last 1–2 chat messages...');
+            const prompt = await generateImagePrompt({
+                ideaText: '',
+                expression: '',
+                genMode: 'edit',
+                refCount: state.selectedIds.length,
+            });
+            state.studioLastPrompt = prompt;
+            promptWrap.style.display = 'block';
+            promptTextEl.textContent = prompt;
+            const lp = document.getElementById('crp-drawer-last-prompt');
+            if (lp) lp.textContent = prompt;
+
+            const { outDataUrl } = await executeComfyGeneration({
+                refIds: state.selectedIds,
+                promptText: prompt,
+                formatPreset: settings.formatPreset || 'post',
+                genMode: 'edit',
+                qualityMode: settings.qualityMode,
+                onStatus: (s) => setStatus(s),
+            });
+            await insertImageIntoChat(outDataUrl);
+            setStatus('Done! Image added to chat. Open "Show prompt used" above to inspect the prompt.', 'ok');
+            window.toastr?.success?.('Image added to chat!', 'CharGram');
+        } catch (err) {
+            setStatus(String(err?.message || err), 'err');
+        } finally {
+            state.isGenerating = false;
+            genBtn.disabled = false;
+            genBtn.textContent = 'Generate';
+        }
+    });
 }
 
 // --- Lasso / Crop / Resize Editor Modal ---
@@ -1385,6 +1535,7 @@ function buildPostCardElement(ig, post, onUpdate) {
                 `).join('')}
             </div>
             <div class="crp-ig-time">${timeAgo(post.createdAt)}</div>
+            ${post.prompt ? `<details style="margin-top:4px;"><summary style="font-size:10px;color:#777;cursor:pointer;">Show prompt used</summary><div style="font-size:11px;color:#cfcfcf;background:#0d0d0d;padding:6px 8px;border-radius:6px;margin-top:3px;white-space:pre-wrap;word-break:break-word;">${escHtml(post.prompt)}</div></details>` : ''}
             <div class="crp-ig-comment-form">
                 <input type="text" data-act="comment-input" placeholder="Add a comment..." />
                 <button type="button" class="crp-btn crp-btn-sm" data-act="comment-send">Post</button>
@@ -2141,16 +2292,7 @@ function addExtensionSettingsPanel() {
     `;
     target.appendChild(wrap);
 
-    wrap.querySelector('#crp-drawer-quick-chat').addEventListener('click', () => {
-        const st = wrap.querySelector('#crp-drawer-status');
-        const lp = wrap.querySelector('#crp-drawer-last-prompt');
-        quickGenerateFromChat((msg, cls) => {
-            if (lp && state.studioLastPrompt) lp.textContent = state.studioLastPrompt;
-            if (!st) return;
-            st.textContent = msg;
-            st.className = `crp-status ${cls || ''}`.trim();
-        });
-    });
+    wrap.querySelector('#crp-drawer-quick-chat').addEventListener('click', () => openChatImageModal());
     wrap.querySelector('#crp-drawer-open-ig').addEventListener('click', () => openInstagramApp('feed'));
     wrap.querySelector('#crp-drawer-open-studio').addEventListener('click', () => openInstagramApp('studio'));
     wrap.querySelector('#crp-drawer-autopost').addEventListener('change', (e) => { settings.autoPostEnabled = e.target.checked; saveSettings(); });
@@ -2165,7 +2307,7 @@ function addWandMenuButtons() {
         b0.id = 'crp-wand-chat-btn';
         b0.className = 'list-group-item flex-container flexGap5';
         b0.innerHTML = `<i class="fa-solid fa-image"></i><span>Generate Image (from Chat)</span>`;
-        b0.addEventListener('click', () => { menu.style.display = 'none'; quickGenerateFromChat(); });
+        b0.addEventListener('click', () => { menu.style.display = 'none'; openChatImageModal(); });
         menu.appendChild(b0);
     }
     if (!document.getElementById('crp-wand-ig-btn')) {
@@ -2213,7 +2355,7 @@ function init() {
         registerChatHook();
     });
     obs.observe(document.body, { childList: true, subtree: true });
-    console.log('[CharGram / ComfyUI Ref Picker] Loaded v3.0.0.');
+    console.log('[CharGram / ComfyUI Ref Picker] Loaded v3.1.0.');
 }
 
 if (document.readyState === 'loading') {
