@@ -230,7 +230,7 @@ function defaultIgData(info) {
             displayName: info.name,
             handle: info.handle,
             bio: 'Living in the moment.',
-            followers: 829000,
+            followers: 8000,
             following: 196,
             statusNote: '',
             statusUpdatedAt: 0,
@@ -262,9 +262,9 @@ async function loadIgData() {
                     drafts: Array.isArray(found.drafts) ? found.drafts : [],
                 }
                 : base;
-            // Upgrade legacy default follower count (428) to 829,000
-            if (merged.profile.followers === 428 || !Number.isFinite(Number(merged.profile.followers))) {
-                merged.profile.followers = 829000;
+            // Upgrade legacy default follower counts (428 / 829,000) to 8,000
+            if (merged.profile.followers === 428 || merged.profile.followers === 829000 || !Number.isFinite(Number(merged.profile.followers))) {
+                merged.profile.followers = 8000;
             }
             state.igCharId = info.id;
             state.igCache = merged;
@@ -996,8 +996,8 @@ async function handleChatReplyHook() {
     // 0) Organically grow follower count while chatting (even if auto-post is off)
     try {
         const igGrow = await loadIgData();
-        const delta = 15 + Math.floor(Math.random() * 81); // +15 to +95 followers per chat turn
-        igGrow.profile.followers = (Number(igGrow.profile.followers) || 829000) + delta;
+        const delta = 2 + Math.floor(Math.random() * 14); // +2 to +15 followers per chat turn
+        igGrow.profile.followers = (Number(igGrow.profile.followers) || 8000) + delta;
         await saveIgData(igGrow);
         if (document.getElementById('crp-ig-backdrop') && state.activeTab === 'profile') {
             renderIgApp();
@@ -1048,7 +1048,7 @@ async function handleChatReplyHook() {
             const ig = await loadIgData();
             if (settings.autoPostBehavior === 'publish_story') {
                 ig.stories.unshift({ id: uid('story'), dataUrl: outDataUrl, caption: bundle.caption, prompt, createdAt: Date.now() });
-                ig.profile.followers = (Number(ig.profile.followers) || 829000) + (60 + Math.floor(Math.random() * 161));
+                ig.profile.followers = (Number(ig.profile.followers) || 8000) + (8 + Math.floor(Math.random() * 28));
                 window.toastr?.success?.(`${info.name} added a new Story!`, 'CharGram');
             } else if (settings.autoPostBehavior === 'publish_post') {
                 ig.posts.unshift({
@@ -1057,12 +1057,12 @@ async function handleChatReplyHook() {
                     caption: bundle.caption,
                     location: bundle.location,
                     prompt,
-                    likes: Math.floor(120 + Math.random() * 680),
+                    likes: Math.floor(120 + Math.random() * 480),
                     liked: false,
                     createdAt: Date.now(),
                     comments: [],
                 });
-                ig.profile.followers = (Number(ig.profile.followers) || 829000) + (120 + Math.floor(Math.random() * 361));
+                ig.profile.followers = (Number(ig.profile.followers) || 8000) + (20 + Math.floor(Math.random() * 56));
                 window.toastr?.success?.(`${info.name} published a new Post!`, 'CharGram');
             } else {
                 ig.drafts.unshift({
@@ -2580,7 +2580,7 @@ function init() {
         registerChatHook();
     });
     obs.observe(document.body, { childList: true, subtree: true });
-    console.log('[CharGram / ComfyUI Ref Picker] Loaded v3.4.0.');
+    console.log('[CharGram / ComfyUI Ref Picker] Loaded v3.4.1.');
 }
 
 if (document.readyState === 'loading') {
