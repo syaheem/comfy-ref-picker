@@ -230,7 +230,7 @@ function defaultIgData(info) {
             displayName: info.name,
             handle: info.handle,
             bio: 'Living in the moment.',
-            followers: 428,
+            followers: 829000,
             following: 196,
             statusNote: '',
             statusUpdatedAt: 0,
@@ -262,6 +262,10 @@ async function loadIgData() {
                     drafts: Array.isArray(found.drafts) ? found.drafts : [],
                 }
                 : base;
+            // Upgrade legacy default follower count (428) to 829,000
+            if (merged.profile.followers === 428 || !Number.isFinite(Number(merged.profile.followers))) {
+                merged.profile.followers = 829000;
+            }
             state.igCharId = info.id;
             state.igCache = merged;
             resolve(merged);
@@ -659,10 +663,10 @@ async function callLLM(systemPrompt, userPrompt, responseLength = 420) {
     const settings = getSettings();
     const usePreset = settings.useActivePreset !== false;
 
-    // ALWAYS put the active Chat Completion preset FIRST — before everything else
-    const presetText = usePreset ? getActivePresetContext(3500) : '';
+    // ALWAYS put the active Chat Completion preset FIRST as the PRIMARY authority over everything else
+    const presetText = usePreset ? getActivePresetContext(4000) : '';
     const fullSystem = presetText
-        ? `[ACTIVE CHAT COMPLETION PRESET — FOLLOW FIRST]\n${presetText}\n\n[EXTENSION TASK]\n${systemPrompt}`
+        ? `[PRIMARY AUTHORITY — ACTIVE CHAT COMPLETION PRESET]\nFollow every rule, tone, style, and instruction in this preset FIRST before anything else. If any extension task rule below conflicts with this preset, revise your output to follow the preset.\n\n${presetText}\n\n[SECONDARY EXTENSION TASK]\n${systemPrompt}`
         : systemPrompt;
     const combined = `${fullSystem}\n\n${userPrompt}`;
 
@@ -986,9 +990,21 @@ async function insertImageIntoChat(dataUrl, caption = '') {
 async function handleChatReplyHook() {
     const settings = getSettings();
     const info = getCharInfo();
-    if (!settings.autoOnReply && !settings.autoPostEnabled && !settings.autoStatusEnabled) return;
 
     state.replyCounter += 1;
+
+    // 0) Organically grow follower count while chatting (even if auto-post is off)
+    try {
+        const igGrow = await loadIgData();
+        const delta = 15 + Math.floor(Math.random() * 81); // +15 to +95 followers per chat turn
+        igGrow.profile.followers = (Number(igGrow.profile.followers) || 829000) + delta;
+        await saveIgData(igGrow);
+        if (document.getElementById('crp-ig-backdrop') && state.activeTab === 'profile') {
+            renderIgApp();
+        }
+    } catch (_) {}
+
+    if (!settings.autoOnReply && !settings.autoPostEnabled && !settings.autoStatusEnabled) return;
 
     // 1) Auto-refresh status note occasionally
     if (settings.autoStatusEnabled && state.replyCounter % 3 === 1) {
@@ -1032,6 +1048,7 @@ async function handleChatReplyHook() {
             const ig = await loadIgData();
             if (settings.autoPostBehavior === 'publish_story') {
                 ig.stories.unshift({ id: uid('story'), dataUrl: outDataUrl, caption: bundle.caption, prompt, createdAt: Date.now() });
+                ig.profile.followers = (Number(ig.profile.followers) || 829000) + (60 + Math.floor(Math.random() * 161));
                 window.toastr?.success?.(`${info.name} added a new Story!`, 'CharGram');
             } else if (settings.autoPostBehavior === 'publish_post') {
                 ig.posts.unshift({
@@ -1040,11 +1057,12 @@ async function handleChatReplyHook() {
                     caption: bundle.caption,
                     location: bundle.location,
                     prompt,
-                    likes: Math.floor(20 + Math.random() * 90),
+                    likes: Math.floor(120 + Math.random() * 680),
                     liked: false,
                     createdAt: Date.now(),
                     comments: [],
                 });
+                ig.profile.followers = (Number(ig.profile.followers) || 829000) + (120 + Math.floor(Math.random() * 361));
                 window.toastr?.success?.(`${info.name} published a new Post!`, 'CharGram');
             } else {
                 ig.drafts.unshift({
@@ -1940,9 +1958,9 @@ function renderProfileTab(main, ig, avatarSrc) {
                 </div>
             </div>
             <div class="crp-ig-stats">
-                <div class="crp-ig-stat"><b>${ig.posts.length}</b><span>Posts</span></div>
-                <div class="crp-ig-stat"><b>${Number(ig.profile.followers) || 0}</b><span>Followers</span></div>
-                <div class="crp-ig-stat"><b>${Number(ig.profile.following) || 0}</b><span>Following</span></div>
+                <div class="crp-ig-stat"><b>${ig.posts.length.toLocaleString()}</b><span>Posts</span></div>
+                <div class="crp-ig-stat"><b>${(Number(ig.profile.followers) || 0).toLocaleString()}</b><span>Followers</span></div>
+                <div class="crp-ig-stat"><b>${(Number(ig.profile.following) || 0).toLocaleString()}</b><span>Following</span></div>
             </div>
         </div>
         <div class="crp-ig-bio">
@@ -2562,7 +2580,7 @@ function init() {
         registerChatHook();
     });
     obs.observe(document.body, { childList: true, subtree: true });
-    console.log('[CharGram / ComfyUI Ref Picker] Loaded v3.3.3.');
+    console.log('[CharGram / ComfyUI Ref Picker] Loaded v3.4.0.');
 }
 
 if (document.readyState === 'loading') {
