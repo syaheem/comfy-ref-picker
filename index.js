@@ -73,8 +73,9 @@ const DEFAULT_SETTINGS = {
     loraName: 'chatrlabs-omni-turbo-8step-fp32.safetensors',
 };
 
+const NEGATIVE_TURBO_PROMPT = 'teeth, showing teeth, visible teeth, open mouth showing teeth';
 const NEGATIVE_DETAIL_PROMPT =
-    'blurry, low quality, distorted face, deformed eyes, changed glasses shape, missing glasses, extra fingers, deformed hands, bad anatomy, watermark, text overlay, logo';
+    'teeth, showing teeth, visible teeth, open mouth showing teeth, blurry, low quality, distorted face, deformed eyes, changed glasses shape, missing glasses, extra fingers, deformed hands, bad anatomy, watermark, text overlay, logo';
 
 let state = {
     library: [], // [{ id, name, dataUrl, createdAt }]
@@ -385,7 +386,7 @@ function buildWorkflow(uploadedNames, promptText, settings, dims, overrides = {}
     const outH = dims?.height || res;
     const steps = isDetail ? Math.max(16, Number(settings.steps) > 12 ? Number(settings.steps) : 20) : (Number(settings.steps) || 8);
     const cfg = isDetail ? 3.5 : (Number(settings.cfg) || 1.0);
-    const negPrompt = isDetail ? NEGATIVE_DETAIL_PROMPT : '';
+    const negPrompt = isDetail ? NEGATIVE_DETAIL_PROMPT : NEGATIVE_TURBO_PROMPT;
 
     // Always connect `vae` to `TextEncodeQwenImage21` (identical to local ImageEdit.json)
     // so `reference_latents` are ALWAYS spliced into the DiT to preserve her exact face & glasses.
@@ -590,13 +591,80 @@ function cleanJsonBlock(raw) {
     return JSON.parse(s);
 }
 
+function getActivePresetContext(maxChars = 3500) {
+    const ctx = getCtx();
+    if (!ctx) return '';
+    const cs = ctx.chatCompletionSettings || ctx.oai_settings || null;
+    if (!cs) return '';
+
+    const parts = [];
+    const prompts = Array.isArray(cs.prompts) ? cs.prompts : [];
+    const promptById = new Map();
+    for (const p of prompts) {
+        if (p && p.identifier) promptById.set(p.identifier, p);
+    }
+
+    // Respect the user's active prompt_order when available
+    const orderList = Array.isArray(cs.prompt_order) ? cs.prompt_order : [];
+    const activeOrder =
+        orderList.find((o) => o && (o.character_id === 100001 || o.character_id === 100000))?.order ||
+        orderList[0]?.order ||
+        [];
+
+    const skipIds = new Set([
+        'chatHistory',
+        'worldInfoBefore',
+        'worldInfoAfter',
+        'charDescription',
+        'charPersonality',
+        'scenario',
+        'dialogueExamples',
+        'personaDescription',
+        'enhanceDefinitions',
+    ]);
+
+    const pushPrompt = (p, enabledOverride) => {
+        if (!p || p.marker) return;
+        if (enabledOverride === false || (enabledOverride === undefined && p.enabled === false)) return;
+        if (skipIds.has(p.identifier)) return;
+        const txt = String(p.content || '').trim();
+        if (!txt) return;
+        parts.push(txt);
+    };
+
+    if (activeOrder.length) {
+        for (const item of activeOrder) {
+            if (!item || !item.identifier) continue;
+            pushPrompt(promptById.get(item.identifier), item.enabled);
+        }
+    } else {
+        for (const p of prompts) {
+            pushPrompt(p, p.enabled);
+        }
+    }
+
+    // Also include main/nsfw/jailbreak top-level fields if not already pulled via prompts[]
+    for (const k of ['main_prompt', 'nsfw_prompt', 'jailbreak_prompt']) {
+        const val = String(cs[k] || '').trim();
+        if (val && !parts.some((x) => x === val)) parts.push(val);
+    }
+
+    return parts.join('\n\n').slice(0, maxChars).trim();
+}
+
 async function callLLM(systemPrompt, userPrompt, responseLength = 420) {
     const ctx = getCtx();
     if (!ctx) throw new Error('TauriTavern context unavailable.');
 
     const settings = getSettings();
     const usePreset = settings.useActivePreset !== false;
-    const combined = `${systemPrompt}\n\n${userPrompt}`;
+
+    // ALWAYS put the active Chat Completion preset FIRST — before everything else
+    const presetText = usePreset ? getActivePresetContext(3500) : '';
+    const fullSystem = presetText
+        ? `[ACTIVE CHAT COMPLETION PRESET — FOLLOW FIRST]\n${presetText}\n\n[EXTENSION TASK]\n${systemPrompt}`
+        : systemPrompt;
+    const combined = `${fullSystem}\n\n${userPrompt}`;
 
     const quietAttempts = [];
     if (typeof ctx.generateQuietPrompt === 'function') {
@@ -615,11 +683,11 @@ async function callLLM(systemPrompt, userPrompt, responseLength = 420) {
     if (typeof ctx.generateRaw === 'function') {
         rawAttempts.push(() => ctx.generateRaw({
             prompt: userPrompt,
-            systemPrompt,
+            systemPrompt: fullSystem,
             responseLength,
             trimNames: false,
         }));
-        rawAttempts.push(() => ctx.generateRaw(userPrompt, undefined, false, false, systemPrompt, responseLength));
+        rawAttempts.push(() => ctx.generateRaw(userPrompt, undefined, false, false, fullSystem, responseLength));
     }
 
     const attempts = usePreset
@@ -682,7 +750,7 @@ async function generateImagePrompt({ ideaText = '', expression = '', genMode = '
     const recentChat = getLastChatSnippet(3);
     const sceneSource = ideaText.trim() || recentChat || 'standing casually in a sunlit room, smiling softly at the camera';
 
-    const lockLine = `Keep her exact face, glasses, hair, and identity identical to ${refsTag}.`;
+    const lockLine = `Keep her exact face, glasses, hair, and identity identical to ${refsTag}. Closed-mouth natural expression, no visible teeth.`;
     const ensureLock = (txt) => {
         const s = stripAgeMentions(String(txt || '').replace(/^["'`]+|["'`]+$/g, '').trim());
         if (!s) return '';
@@ -2494,7 +2562,7 @@ function init() {
         registerChatHook();
     });
     obs.observe(document.body, { childList: true, subtree: true });
-    console.log('[CharGram / ComfyUI Ref Picker] Loaded v3.3.2.');
+    console.log('[CharGram / ComfyUI Ref Picker] Loaded v3.3.3.');
 }
 
 if (document.readyState === 'loading') {
