@@ -622,14 +622,18 @@ async function callLLM(systemPrompt, userPrompt, responseLength = 420) {
     throw new Error(lastErr?.message || 'LLM returned an empty response. Check API connection.');
 }
 
-function getLastChatSnippet(maxMsgs = 4) {
+function getLastChatSnippet(maxMsgs = 3) {
     const ctx = getCtx();
     if (!ctx?.chat?.length) return '';
-    const slice = ctx.chat
-        .slice(-maxMsgs)
-        .filter((m) => m && typeof m.mes === 'string' && m.mes.trim())
-        .map((m) => `${m.is_user ? 'User' : (m.name || 'Character')}: ${m.mes.replace(/\*+/g, '').trim().slice(0, 350)}`);
-    return slice.join('\n');
+    const collected = [];
+    for (let i = ctx.chat.length - 1; i >= 0 && collected.length < maxMsgs; i--) {
+        const m = ctx.chat[i];
+        if (!m || m.is_system || typeof m.mes !== 'string') continue;
+        const clean = m.mes.replace(/\[Shared IG Post[^\]]*\]/gi, '').replace(/\*+/g, '').trim();
+        if (!clean) continue;
+        collected.unshift(`${m.is_user ? 'User' : (m.name || 'Character')}: ${clean.slice(0, 350)}`);
+    }
+    return collected.join('\n');
 }
 
 function getLastCharMessage() {
@@ -1161,11 +1165,21 @@ async function openChatImageModal() {
         genBtn.disabled = true;
         genBtn.textContent = 'Generating...';
         try {
-            setStatus('Writing prompt from the last 3 chat messages... (you can close this & keep chatting!)');
+            setStatus('Reading persona, lorebooks & last 3 chat messages... (you can close this & keep chatting!)');
             window.toastr?.info?.('Generating image in the background — keep chatting!', 'CharGram');
+            // Use the exact same 2-step pipeline as Posts/Studio (which works reliably!)
+            let ideaText = '';
+            let exprText = '';
+            try {
+                const bundle = await generatePostBundleWithGemma('');
+                ideaText = bundle.idea || '';
+                exprText = bundle.expression || '';
+            } catch (e) {
+                console.warn('[CharGram] bundle step fallback:', e);
+            }
             const prompt = await generateImagePrompt({
-                ideaText: '',
-                expression: '',
+                ideaText,
+                expression: exprText,
                 genMode: 'edit',
                 refCount: state.selectedIds.length,
             });
@@ -2458,7 +2472,7 @@ function init() {
         registerChatHook();
     });
     obs.observe(document.body, { childList: true, subtree: true });
-    console.log('[CharGram / ComfyUI Ref Picker] Loaded v3.3.0.');
+    console.log('[CharGram / ComfyUI Ref Picker] Loaded v3.3.1.');
 }
 
 if (document.readyState === 'loading') {
