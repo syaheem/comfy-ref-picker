@@ -1,154 +1,136 @@
-/* ComfyUI Ref Picker - TauriTavern Extension */
-#crp-modal-backdrop {
-    position: fixed;
-    inset: 0;
-    z-index: 99999;
-    background: rgba(8, 10, 14, 0.82);
-    backdrop-filter: blur(4px);
-    display: flex;
+/* ComfyUI Ref Picker & Character Instagram (v2.0.0) */
+
+/* --- Shared Buttons & Inputs --- */
+.crp-btn {
+    background: #262626;
+    color: #f5f5f5;
+    border: 1px solid #363636;
+    border-radius: 8px;
+    padding: 7px 12px;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    display: inline-flex;
     align-items: center;
     justify-content: center;
-    padding: 12px;
+    gap: 6px;
+    transition: background 0.12s ease, opacity 0.12s ease;
+    text-decoration: none;
+    line-height: 1.2;
+    min-height: 34px;
     box-sizing: border-box;
-    font-family: inherit;
 }
-
-#crp-modal {
-    background: #181a20;
-    color: #eef1f6;
-    border: 1px solid #2e3340;
-    border-radius: 12px;
-    width: min(920px, 100%);
-    max-height: 92vh;
-    display: flex;
-    flex-direction: column;
-    overflow: hidden;
-    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55);
-}
-
-.crp-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 12px 16px;
-    border-bottom: 1px solid #2a2f3b;
-    background: #13151a;
-}
-
-.crp-header h3 {
-    margin: 0;
-    font-size: 16px;
+.crp-btn:hover { background: #323232; }
+.crp-btn:disabled { opacity: 0.48; cursor: not-allowed; }
+.crp-btn-primary {
+    background: #0095f6;
+    border-color: #0095f6;
+    color: #fff;
     font-weight: 600;
-    display: flex;
-    align-items: center;
-    gap: 8px;
 }
-
-.crp-close {
-    background: transparent;
+.crp-btn-primary:hover { background: #1aa1f7; }
+.crp-btn-ig {
+    background: linear-gradient(45deg, #f09433 0%, #e6683c 25%, #dc2743 50%, #cc2366 75%, #bc1888 100%);
     border: none;
-    color: #9aa3b2;
-    font-size: 20px;
-    cursor: pointer;
-    padding: 2px 8px;
-    border-radius: 6px;
+    color: #fff;
+    font-weight: 600;
 }
-.crp-close:hover { background: #262b36; color: #fff; }
-
-.crp-body {
-    padding: 14px 16px;
-    overflow-y: auto;
-    display: flex;
-    flex-direction: column;
-    gap: 14px;
+.crp-btn-ig:hover { filter: brightness(1.08); }
+.crp-btn-active {
+    background: #1b365d;
+    border-color: #0095f6;
+    color: #fff;
+}
+.crp-btn-danger {
+    background: #3d1d22;
+    border-color: #6b2932;
+    color: #ff9ba5;
+}
+.crp-btn-danger:hover { background: #52242b; }
+.crp-btn-sm {
+    padding: 5px 9px;
+    font-size: 12px;
+    min-height: 28px;
 }
 
 .crp-row {
     display: flex;
     flex-wrap: wrap;
-    gap: 10px;
+    gap: 8px;
     align-items: center;
 }
-
+.crp-row-between {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+}
 .crp-label {
     font-size: 12px;
-    color: #a9b2c3;
+    color: #a8a8a8;
     margin-bottom: 4px;
     display: block;
 }
-
 .crp-input, .crp-textarea, .crp-select {
-    background: #0f1116;
-    color: #eef1f6;
-    border: 1px solid #303645;
+    background: #121212;
+    color: #f5f5f5;
+    border: 1px solid #333;
     border-radius: 8px;
     padding: 8px 10px;
     font-size: 13px;
     box-sizing: border-box;
+    width: 100%;
+    font-family: inherit;
 }
 .crp-input:focus, .crp-textarea:focus, .crp-select:focus {
     outline: none;
-    border-color: #5b8cff;
+    border-color: #0095f6;
 }
 .crp-textarea {
-    width: 100%;
-    min-height: 76px;
+    min-height: 68px;
     resize: vertical;
 }
-
-.crp-btn {
-    background: #272c38;
-    color: #eef1f6;
-    border: 1px solid #383f50;
+.crp-status {
+    font-size: 12px;
+    color: #b5b5b5;
+    background: #141414;
+    border: 1px solid #2a2a2a;
     border-radius: 8px;
-    padding: 7px 12px;
-    font-size: 13px;
-    cursor: pointer;
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    transition: background 0.12s ease;
+    padding: 8px 10px;
+    min-height: 18px;
+    word-break: break-word;
 }
-.crp-btn:hover { background: #333a4a; }
-.crp-btn:disabled { opacity: 0.5; cursor: not-allowed; }
-.crp-btn-primary {
-    background: #3b6ef5;
-    border-color: #4f7ef7;
-    color: #fff;
-    font-weight: 600;
-}
-.crp-btn-primary:hover { background: #4c7bf7; }
-.crp-btn-active {
-    background: #2e4a8c;
-    border-color: #5b8cff;
-    color: #fff;
-}
-.crp-btn-danger {
-    background: #4e2228;
-    border-color: #7c313a;
-}
-.crp-btn-danger:hover { background: #672b33; }
+.crp-status.err { color: #ff8e99; border-color: #6e2a34; background: #1e1214; }
+.crp-status.ok { color: #7ee2a8; border-color: #26593a; background: #111c15; }
 
+/* --- Extension Drawer --- */
+.crp-settings-box {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 6px 0;
+}
 .crp-gallery {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
-    gap: 10px;
-    max-height: 220px;
+    grid-template-columns: repeat(auto-fill, minmax(84px, 1fr));
+    gap: 8px;
+    max-height: 210px;
     overflow-y: auto;
-    padding: 8px;
-    background: #101217;
-    border: 1px solid #282d38;
-    border-radius: 8px;
+    padding: 6px;
+    background: #0d0d0d;
+    border: 1px solid #262626;
+    border-radius: 10px;
 }
-
 .crp-thumb {
     position: relative;
     border-radius: 8px;
     overflow: hidden;
-    border: 2px solid #282d38;
+    border: 2px solid #262626;
     cursor: pointer;
     aspect-ratio: 1 / 1;
-    background: #0b0d11;
+    background: #080808;
+    flex-shrink: 0;
 }
 .crp-thumb img {
     width: 100%;
@@ -157,19 +139,19 @@
     display: block;
 }
 .crp-thumb.selected {
-    border-color: #5b8cff;
-    box-shadow: 0 0 0 2px rgba(91, 140, 255, 0.35);
+    border-color: #0095f6;
+    box-shadow: 0 0 0 2px rgba(0, 149, 246, 0.35);
 }
 .crp-thumb-badge {
     position: absolute;
     top: 4px;
     left: 4px;
-    background: #3b6ef5;
+    background: #0095f6;
     color: #fff;
-    font-size: 11px;
+    font-size: 10px;
     font-weight: 700;
-    width: 20px;
-    height: 20px;
+    width: 18px;
+    height: 18px;
     border-radius: 50%;
     display: flex;
     align-items: center;
@@ -177,46 +159,539 @@
 }
 .crp-thumb-actions {
     position: absolute;
-    bottom: 4px;
-    right: 4px;
-    left: 4px;
+    bottom: 3px;
+    left: 3px;
+    right: 3px;
     display: flex;
     justify-content: space-between;
-    gap: 4px;
+    gap: 3px;
 }
 .crp-thumb-mini {
-    background: rgba(15, 17, 22, 0.85);
+    background: rgba(0, 0, 0, 0.78);
     color: #fff;
-    border: 1px solid rgba(255, 255, 255, 0.18);
+    border: 1px solid rgba(255, 255, 255, 0.22);
     border-radius: 5px;
-    padding: 2px 6px;
+    padding: 2px 5px;
     font-size: 10px;
     cursor: pointer;
+    line-height: 1.1;
 }
-.crp-thumb-mini:hover { background: #3b6ef5; }
-.crp-thumb-mini.del:hover { background: #b8323f; }
+.crp-thumb-mini:hover { background: #0095f6; }
+.crp-thumb-mini.del:hover { background: #ed4956; }
+.crp-empty {
+    color: #8e8e8e;
+    font-size: 12px;
+    text-align: center;
+    padding: 20px 10px;
+    grid-column: 1 / -1;
+}
+#crp-wand-btn, #crp-wand-ig-btn {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+}
 
-.crp-editor-wrap {
-    background: #0d0f14;
-    border: 1px solid #2a2f3b;
+/* --- Full Instagram Overlay --- */
+#crp-ig-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 99990;
+    background: rgba(0, 0, 0, 0.88);
+    display: flex;
+    justify-content: center;
+    align-items: stretch;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    color: #f5f5f5;
+}
+#crp-ig-app {
+    background: #000;
+    width: min(540px, 100%);
+    height: 100%;
+    max-height: 100dvh;
+    display: flex;
+    flex-direction: column;
+    border-left: 1px solid #262626;
+    border-right: 1px solid #262626;
+    position: relative;
+    overflow: hidden;
+}
+@media (max-width: 560px) {
+    #crp-ig-app {
+        width: 100%;
+        border: none;
+    }
+}
+
+.crp-ig-topbar {
+    height: 52px;
+    padding: 0 14px;
+    border-bottom: 1px solid #262626;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-shrink: 0;
+    background: #000;
+}
+.crp-ig-wordmark {
+    font-size: 20px;
+    font-weight: 700;
+    letter-spacing: -0.4px;
+    background: linear-gradient(45deg, #f09433, #dc2743, #bc1888);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+}
+.crp-ig-icon-btn {
+    background: transparent;
+    border: none;
+    color: #f5f5f5;
+    font-size: 18px;
+    width: 36px;
+    height: 36px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    position: relative;
+}
+.crp-ig-icon-btn:hover { background: #1a1a1a; }
+
+.crp-ig-main {
+    flex: 1;
+    overflow-y: auto;
+    overflow-x: hidden;
+    -webkit-overflow-scrolling: touch;
+}
+
+.crp-ig-nav {
+    height: 54px;
+    border-top: 1px solid #262626;
+    background: #000;
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    flex-shrink: 0;
+}
+.crp-ig-nav-btn {
+    background: transparent;
+    border: none;
+    color: #8e8e8e;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    font-size: 10px;
+    cursor: pointer;
+    position: relative;
+}
+.crp-ig-nav-btn i { font-size: 19px; }
+.crp-ig-nav-btn.active { color: #f5f5f5; font-weight: 600; }
+.crp-ig-dot {
+    position: absolute;
+    top: 7px;
+    right: calc(50% - 16px);
+    background: #ed4956;
+    color: #fff;
+    font-size: 9px;
+    font-weight: 700;
+    padding: 1px 4px;
+    border-radius: 10px;
+    min-width: 14px;
+    text-align: center;
+}
+
+/* --- Stories Tray --- */
+.crp-ig-stories-tray {
+    display: flex;
+    gap: 14px;
+    padding: 12px 14px;
+    overflow-x: auto;
+    border-bottom: 1px solid #1f1f1f;
+    align-items: flex-start;
+    scrollbar-width: none;
+}
+.crp-ig-stories-tray::-webkit-scrollbar { display: none; }
+.crp-ig-story-chip {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 5px;
+    cursor: pointer;
+    width: 72px;
+    flex-shrink: 0;
+    position: relative;
+}
+.crp-ig-avatar-ring {
+    width: 64px;
+    height: 64px;
+    border-radius: 50%;
+    padding: 3px;
+    background: #363636;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-sizing: border-box;
+    position: relative;
+}
+.crp-ig-avatar-ring.has-story {
+    background: linear-gradient(45deg, #f09433 0%, #e6683c 25%, #dc2743 50%, #cc2366 75%, #bc1888 100%);
+}
+.crp-ig-avatar-ring img,
+.crp-ig-avatar-ring .crp-ig-avatar-fallback {
+    width: 100%;
+    height: 100%;
+    border-radius: 50%;
+    object-fit: cover;
+    border: 2px solid #000;
+    background: #1a1a1a;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-weight: 700;
+    font-size: 20px;
+    color: #fff;
+}
+.crp-ig-story-plus {
+    position: absolute;
+    right: -1px;
+    bottom: -1px;
+    width: 20px;
+    height: 20px;
+    border-radius: 50%;
+    background: #0095f6;
+    color: #fff;
+    border: 2px solid #000;
+    font-size: 13px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+}
+.crp-ig-story-name {
+    font-size: 11px;
+    color: #e0e0e0;
+    max-width: 72px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+.crp-ig-note-pill {
+    position: absolute;
+    top: -10px;
+    left: 50%;
+    transform: translateX(-50%);
+    background: #262626;
+    color: #f5f5f5;
+    border: 1px solid #3a3a3a;
+    border-radius: 12px;
+    padding: 3px 8px;
+    font-size: 10px;
+    max-width: 110px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    z-index: 2;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
+}
+
+/* --- Feed Posts --- */
+.crp-ig-post {
+    border-bottom: 1px solid #1f1f1f;
+    padding-bottom: 12px;
+}
+.crp-ig-post-hdr {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 12px;
+}
+.crp-ig-post-user {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    cursor: pointer;
+}
+.crp-ig-post-avatar {
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    object-fit: cover;
+    background: #222;
+    border: 1px solid #333;
+}
+.crp-ig-post-handle {
+    font-size: 13px;
+    font-weight: 600;
+    color: #f5f5f5;
+}
+.crp-ig-post-loc {
+    font-size: 11px;
+    color: #8e8e8e;
+}
+.crp-ig-post-media {
+    width: 100%;
+    background: #0a0a0a;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+}
+.crp-ig-post-media img {
+    width: 100%;
+    max-height: 620px;
+    object-fit: cover;
+    display: block;
+}
+.crp-ig-post-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 6px 8px 2px;
+}
+.crp-ig-like.liked { color: #ff3040; }
+.crp-ig-post-meta {
+    padding: 0 12px;
+    font-size: 13px;
+    line-height: 1.45;
+}
+.crp-ig-likes { font-weight: 600; margin-bottom: 3px; }
+.crp-ig-caption b { margin-right: 5px; }
+.crp-ig-time { font-size: 10px; color: #8e8e8e; text-transform: uppercase; margin-top: 4px; }
+.crp-ig-comments {
+    margin-top: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+.crp-ig-comment {
+    font-size: 13px;
+    color: #e6e6e6;
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 6px;
+}
+.crp-ig-comment b { margin-right: 5px; color: #fff; }
+.crp-ig-comment-del {
+    background: transparent;
+    border: none;
+    color: #666;
+    font-size: 12px;
+    cursor: pointer;
+    padding: 0 4px;
+}
+.crp-ig-comment-del:hover { color: #ed4956; }
+.crp-ig-comment-form {
+    display: flex;
+    gap: 6px;
+    margin-top: 8px;
+    align-items: center;
+}
+.crp-ig-comment-form input {
+    flex: 1;
+    background: transparent;
+    border: none;
+    border-top: 1px solid #1f1f1f;
+    color: #f5f5f5;
+    padding: 8px 4px;
+    font-size: 13px;
+}
+.crp-ig-comment-form input:focus { outline: none; }
+
+/* --- Profile Tab --- */
+.crp-ig-profile-wrap {
+    padding: 16px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+.crp-ig-profile-top {
+    display: flex;
+    align-items: center;
+    gap: 18px;
+}
+.crp-ig-profile-avatar-box {
+    position: relative;
+    flex-shrink: 0;
+    cursor: pointer;
+}
+.crp-ig-profile-avatar-box .crp-ig-avatar-ring {
+    width: 84px;
+    height: 84px;
+}
+.crp-ig-stats {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    flex: 1;
+    text-align: center;
+    gap: 6px;
+}
+.crp-ig-stat b { display: block; font-size: 16px; color: #fff; }
+.crp-ig-stat span { font-size: 12px; color: #a8a8a8; }
+.crp-ig-bio {
+    font-size: 13px;
+    line-height: 1.45;
+    color: #f0f0f0;
+}
+.crp-ig-bio .crp-ig-bio-name { font-weight: 700; font-size: 14px; }
+.crp-ig-note-card {
+    background: #141414;
+    border: 1px solid #2a2a2a;
+    border-radius: 12px;
+    padding: 10px 12px;
+    font-size: 13px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+}
+.crp-ig-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 2px;
+}
+.crp-ig-grid-tile {
+    aspect-ratio: 1 / 1;
+    background: #111;
+    overflow: hidden;
+    cursor: pointer;
+    position: relative;
+}
+.crp-ig-grid-tile img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+}
+.crp-ig-grid-badge {
+    position: absolute;
+    top: 5px;
+    right: 5px;
+    background: rgba(0, 0, 0, 0.72);
+    color: #fff;
+    font-size: 10px;
+    padding: 2px 5px;
+    border-radius: 5px;
+}
+
+/* --- Studio Tab --- */
+.crp-ig-studio {
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+.crp-ig-card {
+    background: #101010;
+    border: 1px solid #262626;
+    border-radius: 12px;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+.crp-ig-card-title {
+    font-size: 13px;
+    font-weight: 700;
+    color: #f5f5f5;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+.crp-chips {
+    display: flex;
+    gap: 6px;
+    overflow-x: auto;
+    padding-bottom: 2px;
+    scrollbar-width: none;
+}
+.crp-chips::-webkit-scrollbar { display: none; }
+.crp-chip {
+    background: #1b1b1b;
+    color: #dcdcdc;
+    border: 1px solid #303030;
+    border-radius: 999px;
+    padding: 5px 11px;
+    font-size: 12px;
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+}
+.crp-chip.active {
+    background: #0095f6;
+    border-color: #0095f6;
+    color: #fff;
+    font-weight: 600;
+}
+.crp-seg {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 6px;
+}
+.crp-seg-2 {
+    display: grid;
+    grid-template-columns: repeat(2, 1fr);
+    gap: 6px;
+}
+.crp-seg-btn {
+    background: #181818;
+    border: 1px solid #2f2f2f;
+    color: #c8c8c8;
     border-radius: 8px;
+    padding: 7px 6px;
+    font-size: 12px;
+    cursor: pointer;
+    text-align: center;
+}
+.crp-seg-btn.active {
+    background: #132a42;
+    border-color: #0095f6;
+    color: #fff;
+    font-weight: 600;
+}
+.crp-draft-card {
+    background: #141414;
+    border: 1px solid #343434;
+    border-radius: 12px;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+.crp-draft-card img {
+    width: 100%;
+    max-height: 360px;
+    object-fit: contain;
+    background: #080808;
+    border-radius: 8px;
+    display: block;
+}
+
+/* --- Editor (Lasso / Crop / Resize) --- */
+.crp-editor-wrap {
+    background: #0d0d0d;
+    border: 1px solid #2f2f2f;
+    border-radius: 10px;
     padding: 10px;
     display: flex;
     flex-direction: column;
     gap: 8px;
     align-items: center;
 }
-
 .crp-canvas-box {
     max-width: 100%;
-    max-height: 360px;
+    max-height: 340px;
     overflow: auto;
-    border: 1px dashed #3c4355;
+    border: 1px dashed #444;
     border-radius: 6px;
-    background: repeating-conic-gradient(#1c1f26 0% 25%, #12141a 0% 50%) 50% / 16px 16px;
+    background: repeating-conic-gradient(#1f1f1f 0% 25%, #121212 0% 50%) 50% / 16px 16px;
     touch-action: none;
 }
-
 #crp-editor-canvas {
     display: block;
     max-width: 100%;
@@ -225,56 +700,134 @@
     touch-action: none;
 }
 
-.crp-status {
-    font-size: 12px;
-    color: #b7c2d6;
-    background: #101319;
-    border: 1px solid #262c38;
-    border-radius: 8px;
-    padding: 8px 10px;
-    min-height: 20px;
-}
-.crp-status.err { color: #ff8e99; border-color: #7c313a; }
-.crp-status.ok { color: #7ee2a8; border-color: #2f6e49; }
-
-.crp-footer {
+/* --- Fullscreen Story Viewer --- */
+#crp-story-viewer {
+    position: fixed;
+    inset: 0;
+    z-index: 99998;
+    background: rgba(0, 0, 0, 0.96);
     display: flex;
     align-items: center;
+    justify-content: center;
+}
+.crp-sv-frame {
+    width: min(440px, 100%);
+    height: 100dvh;
+    max-height: 100dvh;
+    background: #0a0a0a;
+    position: relative;
+    display: flex;
+    flex-direction: column;
     justify-content: space-between;
-    padding: 10px 16px;
-    border-top: 1px solid #2a2f3b;
-    background: #13151a;
-    gap: 10px;
-    flex-wrap: wrap;
+    overflow: hidden;
 }
-
-.crp-preview img {
-    max-width: 100%;
-    max-height: 320px;
-    border-radius: 8px;
-    border: 1px solid #303645;
-    display: block;
-    margin: 0 auto;
+.crp-sv-img {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    background: #050505;
 }
-
-#crp-wand-btn {
+.crp-sv-top {
+    position: relative;
+    z-index: 2;
+    padding: 10px 12px 18px;
+    background: linear-gradient(to bottom, rgba(0, 0, 0, 0.78), transparent);
+}
+.crp-sv-bars {
     display: flex;
-    align-items: center;
-    gap: 8px;
-    cursor: pointer;
+    gap: 4px;
+    margin-bottom: 10px;
 }
-
-.crp-settings-box {
+.crp-sv-bar {
+    flex: 1;
+    height: 3px;
+    background: rgba(255, 255, 255, 0.3);
+    border-radius: 2px;
+    overflow: hidden;
+}
+.crp-sv-bar > i {
+    display: block;
+    height: 100%;
+    background: #fff;
+}
+.crp-sv-tap-left, .crp-sv-tap-right {
+    position: absolute;
+    top: 70px;
+    bottom: 110px;
+    z-index: 1;
+}
+.crp-sv-tap-left { left: 0; width: 35%; }
+.crp-sv-tap-right { right: 0; width: 65%; }
+.crp-sv-bottom {
+    position: relative;
+    z-index: 2;
+    padding: 18px 12px 14px;
+    background: linear-gradient(to top, rgba(0, 0, 0, 0.88), transparent);
     display: flex;
     flex-direction: column;
     gap: 8px;
-    padding: 8px 0;
+}
+.crp-sv-caption {
+    font-size: 14px;
+    color: #fff;
+    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.8);
+    line-height: 1.4;
 }
 
-.crp-empty {
-    color: #8b95a7;
-    font-size: 12px;
-    text-align: center;
-    padding: 18px 8px;
-    grid-column: 1 / -1;
+/* --- Simple Modal (for post detail / edit profile / legacy ref picker) --- */
+#crp-modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 99995;
+    background: rgba(0, 0, 0, 0.82);
+    backdrop-filter: blur(4px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 12px;
+    box-sizing: border-box;
+}
+#crp-modal {
+    background: #141414;
+    color: #f5f5f5;
+    border: 1px solid #2e2e2e;
+    border-radius: 14px;
+    width: min(540px, 100%);
+    max-height: 92dvh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+.crp-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 12px 14px;
+    border-bottom: 1px solid #262626;
+}
+.crp-header h3 { margin: 0; font-size: 15px; font-weight: 600; }
+.crp-close {
+    background: transparent;
+    border: none;
+    color: #a8a8a8;
+    font-size: 22px;
+    cursor: pointer;
+    padding: 0 6px;
+}
+.crp-body {
+    padding: 12px 14px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+.crp-preview img {
+    max-width: 100%;
+    max-height: 300px;
+    border-radius: 8px;
+    border: 1px solid #303030;
+    display: block;
+    margin: 0 auto;
 }

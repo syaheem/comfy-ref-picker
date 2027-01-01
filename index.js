@@ -1,40 +1,114 @@
-/* ComfyUI Ref Picker — TauriTavern / SillyTavern Third-Party Extension
- * Pick 1–3 saved reference images, lasso/crop/resize them, upload directly to ComfyUI,
- * run Qwen-Image-2.1-Turbo-8step-ImageEdit, and insert the result into chat.
+/* ComfyUI Ref Picker & Character Instagram (v2.0.0)
+ * TauriTavern / SillyTavern Third-Party Extension
+ *
+ * Key fixes in v2.0.0:
+ * - Fixes the "only changed the hijab / didn't move pose or expression" bug:
+ *   * `New Scene` mode (default) omits `vae` on `TextEncodeQwenImage21`, enabling
+ *     Qwen-Image 2.1's `keep_vision=True` mode so Qwen3-VL passes her face & glasses
+ *     without pixel-locking the old pose, expression, framing, or background.
+ *   * `In-Place Edit` mode wires `vae` for strict pixel-locked edits with imperative work-order prompts.
+ *   * `High Detail` mode bypasses the 8-step Turbo LoRA (20 steps, CFG 3.5) for sharper expressions & glasses.
+ *   * Uses `generateRaw` with an explicit non-empty system+user prompt first (fixes Chutes `messages: []` error).
+ *   * Expression quick-chips + hard age-word stripping + strict face & glasses preservation.
+ *
+ * New Instagram experience (`CharGram`):
+ * - Home Feed: Stories ring + vertical Posts with likes, captions, comments, AI comment replies, Share-to-Chat.
+ * - Profile: Avatar (with Story ring), floating Status Note bubble, editable bio/handle/followers, 3-column grid.
+ * - Studio: ONE unified place to pick 1–3 saved reference images (with Lasso/Crop/Resize), dictate post/story
+ *   ideas, pick Post (4:5) / Square (1:1) / Story (9:16), pick expression, generate image + Gemma 4 caption,
+ *   and decide whether to Publish to Posts, Publish to Story, Send to Chat, or keep/discard as Draft.
+ * - Autonomous mode: Option for Gemma 4 to update her Status Note or post a Story/Post while chatting
+ *   (either saved as a Draft for your approval or auto-published).
  */
 
 const EXT_KEY = 'comfy_ref_picker';
 const DB_NAME = 'comfy_ref_picker_db';
-const DB_STORE = 'images';
+const DB_VERSION = 2;
+const DB_STORE_IMAGES = 'images';
+const DB_STORE_IG = 'ig_data';
 const MAX_REFS = 3;
+
+const FORMAT_PRESETS = {
+    post: { label: 'Post 4:5', width: 896, height: 1120 },
+    square: { label: 'Square 1:1', width: 1024, height: 1024 },
+    story: { label: 'Story 9:16', width: 768, height: 1344 },
+};
+
+const EXPRESSION_CHIPS = [
+    { id: '', label: 'Auto' },
+    { id: 'warm genuine smile looking directly at the camera with slightly crinkled smiling eyes', label: 'Warm Smile' },
+    { id: 'wide joyful open-mouth laugh with eyes happily squinted and head tilted slightly back', label: 'Big Laugh' },
+    { id: 'soft shy half-smile glancing sideways at the camera with a faint blush', label: 'Shy Glance' },
+    { id: 'playful winking expression with a cheeky smirk', label: 'Wink' },
+    { id: 'calm relaxed sleepy gaze with softly parted lips and relaxed brows', label: 'Sleepy Calm' },
+    { id: 'bright excited beaming grin with wide sparkling eyes and raised brows', label: 'Excited' },
+    { id: 'candid thoughtful look gazing off-camera toward the window', label: 'Looking Away' },
+    { id: 'cute slight pout with furrowed brows looking straight into the lens', label: 'Pouting' },
+    { id: 'curious surprised expression with wide eyes and raised eyebrows', label: 'Surprised' },
+    { id: 'confident composed gentle smile with steady direct eye contact', label: 'Confident' },
+];
 
 const DEFAULT_SETTINGS = {
     comfyUrl: '',
+    genMode: 'new_scene', // 'new_scene' (keep_vision=True, free pose/bg) | 'edit' (vae pixel-locked)
+    qualityMode: 'turbo', // 'turbo' (8 steps, CFG 1.0) | 'detail' (20 steps, CFG 3.5, bypass LoRA)
+    formatPreset: 'post', // 'post' | 'square' | 'story'
     steps: 8,
     cfg: 1.0,
     resolution: 1024,
-    defaultPrompt: 'Place the character from the reference image in the scene described. Natural candid photography, realistic lighting and skin texture. Keep the face, hair, and identity identical to the reference image.',
     sendToChat: true,
-    instantOnClick: true,
-    autoOnReply: false,
-    autoExpandPrompt: true,
     selectedIds: [],
+    autoOnReply: false,
+    autoPostEnabled: false,
+    autoPostEvery: 4, // every N AI replies
+    autoPostBehavior: 'draft', // 'draft' | 'publish_story' | 'publish_post'
+    autoStatusEnabled: true,
+    autoReplyComments: true,
     unetName: 'qwen-image-2.1-step90000-Q4_K_M.gguf',
     clipName: 'Qwen3VL-8B-Instruct-Q4_K_M.gguf',
     vaeName: 'qwen_image_2.1_vae_bf16.safetensors',
     loraName: 'chatrlabs-omni-turbo-8step-fp32.safetensors',
 };
 
+const NEGATIVE_DETAIL_PROMPT =
+    'blurry, low quality, distorted face, deformed eyes, changed glasses shape, missing glasses, extra fingers, deformed hands, bad anatomy, watermark, text overlay, logo';
+
 let state = {
     library: [], // [{ id, name, dataUrl, createdAt }]
-    selectedIds: [], // ordered up to MAX_REFS
+    selectedIds: [],
     editedDataUrls: {}, // { [id]: dataUrl }
-    editingId: null,
     activePollAbort: false,
+    isGenerating: false,
+    activeTab: 'feed', // 'feed' | 'profile' | 'studio' | 'settings'
+    igCache: null,
+    igCharId: null,
+    replyCounter: 0,
+    studioIdea: '',
+    studioCaption: '',
+    studioLocation: '',
+    studioExpression: '',
+    studioLastPrompt: '',
+    studioPreview: null, // { dataUrl, prompt, caption, location, format, refs, createdAt }
+    studioStatus: { msg: 'Pick 1–3 reference photo(s), describe your idea, and tap Generate.', cls: '' },
+    lastError: '',
 };
+
+// --- Utilities ---
+function escHtml(s) {
+    return String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
 
 function getCtx() {
     return window.SillyTavern?.getContext?.() || null;
+}
+
+function normalizeBaseUrl(url) {
+    return String(url || '').trim().replace(/\/+$/, '');
 }
 
 function getSettings() {
@@ -48,7 +122,6 @@ function getSettings() {
             ctx.extensionSettings[EXT_KEY][k] = v;
         }
     }
-    // Auto-reuse the ComfyUI URL from TauriTavern's built-in Image Generation settings if empty
     if (!ctx.extensionSettings[EXT_KEY].comfyUrl) {
         const builtinUrl = ctx.extensionSettings?.sd?.comfy_url || '';
         if (builtinUrl) ctx.extensionSettings[EXT_KEY].comfyUrl = normalizeBaseUrl(builtinUrl);
@@ -61,14 +134,45 @@ function saveSettings() {
     ctx?.saveSettingsDebounced?.();
 }
 
-// --- IndexedDB storage for the user's reference image library ---
+function getCharInfo() {
+    const ctx = getCtx();
+    const charObj = (ctx?.characters && ctx?.characterId != null) ? ctx.characters[ctx.characterId] : null;
+    const rawId = charObj?.avatar || ctx?.name2 || 'default';
+    const name = ctx?.name2 || charObj?.name || 'Character';
+    const safeHandle = name.toLowerCase().replace(/[^a-z0-9._]+/g, '').slice(0, 20) || 'character';
+    let builtinAvatar = '';
+    if (charObj?.avatar) {
+        if (typeof window.__TAURITAVERN_THUMBNAIL__ === 'function') {
+            try { builtinAvatar = window.__TAURITAVERN_THUMBNAIL__('avatar', charObj.avatar); } catch (_) {}
+        }
+        if (!builtinAvatar) builtinAvatar = `/characters/${encodeURIComponent(charObj.avatar)}`;
+    }
+    return { id: String(rawId), name, handle: safeHandle, builtinAvatar, charObj };
+}
+
+function timeAgo(ts) {
+    const diff = Math.max(0, Math.floor((Date.now() - (ts || Date.now())) / 1000));
+    if (diff < 60) return `${diff}s ago`;
+    if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+    return `${Math.floor(diff / 86400)}d ago`;
+}
+
+function uid(prefix = 'id') {
+    return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
+// --- IndexedDB (v2 preserves existing `images` store and adds `ig_data`) ---
 function openDB() {
     return new Promise((resolve, reject) => {
-        const req = indexedDB.open(DB_NAME, 1);
+        const req = indexedDB.open(DB_NAME, DB_VERSION);
         req.onupgradeneeded = () => {
             const db = req.result;
-            if (!db.objectStoreNames.contains(DB_STORE)) {
-                db.createObjectStore(DB_STORE, { keyPath: 'id' });
+            if (!db.objectStoreNames.contains(DB_STORE_IMAGES)) {
+                db.createObjectStore(DB_STORE_IMAGES, { keyPath: 'id' });
+            }
+            if (!db.objectStoreNames.contains(DB_STORE_IG)) {
+                db.createObjectStore(DB_STORE_IG, { keyPath: 'charId' });
             }
         };
         req.onsuccess = () => resolve(req.result);
@@ -76,11 +180,11 @@ function openDB() {
     });
 }
 
-async function dbLoadAll() {
+async function dbLoadAllImages() {
     const db = await openDB();
     return new Promise((resolve, reject) => {
-        const tx = db.transaction(DB_STORE, 'readonly');
-        const req = tx.objectStore(DB_STORE).getAll();
+        const tx = db.transaction(DB_STORE_IMAGES, 'readonly');
+        const req = tx.objectStore(DB_STORE_IMAGES).getAll();
         req.onsuccess = () => {
             const items = (req.result || []).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
             resolve(items);
@@ -89,32 +193,112 @@ async function dbLoadAll() {
     });
 }
 
-async function dbPut(item) {
+async function dbPutImage(item) {
     const db = await openDB();
     return new Promise((resolve, reject) => {
-        const tx = db.transaction(DB_STORE, 'readwrite');
-        tx.objectStore(DB_STORE).put(item);
+        const tx = db.transaction(DB_STORE_IMAGES, 'readwrite');
+        tx.objectStore(DB_STORE_IMAGES).put(item);
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error);
     });
 }
 
-async function dbDelete(id) {
+async function dbDeleteImage(id) {
     const db = await openDB();
     return new Promise((resolve, reject) => {
-        const tx = db.transaction(DB_STORE, 'readwrite');
-        tx.objectStore(DB_STORE).delete(id);
+        const tx = db.transaction(DB_STORE_IMAGES, 'readwrite');
+        tx.objectStore(DB_STORE_IMAGES).delete(id);
         tx.oncomplete = () => resolve();
         tx.onerror = () => reject(tx.error);
     });
 }
 
+function defaultIgData(info) {
+    return {
+        charId: info.id,
+        profile: {
+            displayName: info.name,
+            handle: info.handle,
+            bio: 'Living in the moment.',
+            followers: 428,
+            following: 196,
+            statusNote: '',
+            statusUpdatedAt: 0,
+            avatarRefId: '', // optional override from library
+        },
+        posts: [], // [{ id, dataUrl, caption, location, prompt, likes, liked, createdAt, comments: [{id, author, text, isUser, createdAt}] }]
+        stories: [], // [{ id, dataUrl, caption, prompt, createdAt }]
+        drafts: [], // [{ id, dataUrl, caption, location, prompt, format, createdAt }]
+    };
+}
+
+async function loadIgData() {
+    const info = getCharInfo();
+    if (state.igCache && state.igCharId === info.id) return state.igCache;
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction(DB_STORE_IG, 'readonly');
+        const req = tx.objectStore(DB_STORE_IG).get(info.id);
+        req.onsuccess = () => {
+            const base = defaultIgData(info);
+            const found = req.result;
+            const merged = found
+                ? {
+                    ...base,
+                    ...found,
+                    profile: { ...base.profile, ...(found.profile || {}) },
+                    posts: Array.isArray(found.posts) ? found.posts : [],
+                    stories: Array.isArray(found.stories) ? found.stories : [],
+                    drafts: Array.isArray(found.drafts) ? found.drafts : [],
+                }
+                : base;
+            state.igCharId = info.id;
+            state.igCache = merged;
+            resolve(merged);
+        };
+        req.onerror = () => reject(req.error);
+    });
+}
+
+async function saveIgData(data) {
+    const info = getCharInfo();
+    data.charId = info.id;
+    state.igCharId = info.id;
+    state.igCache = data;
+    const db = await openDB();
+    return new Promise((resolve, reject) => {
+        const tx = db.transaction(DB_STORE_IG, 'readwrite');
+        tx.objectStore(DB_STORE_IG).put(data);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+    });
+}
+
+function resolveProfileAvatar(ig) {
+    const p = ig?.profile || {};
+    if (p.avatarRefId) {
+        const ref = state.library.find((x) => x.id === p.avatarRefId);
+        if (ref) return state.editedDataUrls[ref.id] || ref.dataUrl;
+    }
+    const info = getCharInfo();
+    if (info.builtinAvatar) return info.builtinAvatar;
+    if (state.library.length) return state.library[0].dataUrl;
+    return '';
+}
+
+function avatarHtml(src, name, cls = 'crp-ig-post-avatar') {
+    if (src) return `<img class="${cls}" src="${src}" alt="${escHtml(name)}" />`;
+    const initial = (name || '?').slice(0, 1).toUpperCase();
+    return `<div class="${cls} crp-ig-avatar-fallback">${escHtml(initial)}</div>`;
+}
+
+// --- Image Conversion Helpers ---
 function fileToDataUrl(file) {
     return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result);
-        reader.onerror = () => reject(reader.error);
-        reader.readAsDataURL(file);
+        const r = new FileReader();
+        r.onload = () => resolve(r.result);
+        r.onerror = () => reject(r.error);
+        r.readAsDataURL(file);
     });
 }
 
@@ -130,10 +314,10 @@ function dataUrlToBlob(dataUrl) {
 
 function blobToDataUrl(blob) {
     return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result);
-        reader.onerror = () => reject(reader.error);
-        reader.readAsDataURL(blob);
+        const r = new FileReader();
+        r.onload = () => resolve(r.result);
+        r.onerror = () => reject(r.error);
+        r.readAsDataURL(blob);
     });
 }
 
@@ -146,11 +330,7 @@ function loadImageEl(src) {
     });
 }
 
-// --- ComfyUI REST API Helpers ---
-function normalizeBaseUrl(url) {
-    return String(url || '').trim().replace(/\/+$/, '');
-}
-
+// --- ComfyUI API & Workflow Builder ---
 async function uploadImageToComfy(baseUrl, blob, filename) {
     const form = new FormData();
     form.append('image', blob, filename);
@@ -167,19 +347,50 @@ async function uploadImageToComfy(baseUrl, blob, filename) {
     return data.name || filename;
 }
 
-function computeTargetDims(imgW, imgH, res) {
+function computeEditDims(imgW, imgH, res) {
     const targetArea = res * res;
     const ratio = Math.min(4, Math.max(0.25, (imgW || 1024) / (imgH || 1024)));
-    const w = Math.max(256, 32 * Math.round(Math.sqrt(targetArea * ratio) / 32));
-    const h = Math.max(256, 32 * Math.round(Math.sqrt(targetArea / ratio) / 32));
-    return { width: w, height: h };
+    return {
+        width: Math.max(256, 32 * Math.round(Math.sqrt(targetArea * ratio) / 32)),
+        height: Math.max(256, 32 * Math.round(Math.sqrt(targetArea / ratio) / 32)),
+    };
 }
 
-function buildWorkflow(uploadedNames, promptText, settings, dims) {
+/**
+ * Builds the ComfyUI API graph for Qwen-Image 2.1.
+ *
+ * Key mode distinction (verified in ComfyUI `nodes_qwen.py` & `qwen_image21.py`):
+ * - `new_scene`: omits `vae` from `TextEncodeQwenImage21` → `keep_vision=True`.
+ *   Qwen3-VL sees her face & glasses semantically WITHOUT splicing pixel-locked
+ *   `ref_latents`. Result: genuinely NEW pose, expression, outfit, angle & background!
+ * - `edit`: connects `vae` to `TextEncodeQwenImage21` → attaches `ref_latents`.
+ *   Result: pixel-aligned in-place edit preserving the reference composition.
+ */
+function buildWorkflow(uploadedNames, promptText, settings, dims, overrides = {}) {
     const seed = Math.floor(Math.random() * 2147483647);
     const res = Number(settings.resolution) || 1024;
+    const genMode = overrides.genMode || settings.genMode || 'new_scene';
+    const qualityMode = overrides.qualityMode || settings.qualityMode || 'turbo';
+    const isEdit = genMode === 'edit';
+    const isDetail = qualityMode === 'detail';
+
     const outW = dims?.width || res;
     const outH = dims?.height || res;
+    const steps = isDetail ? Math.max(16, Number(settings.steps) > 12 ? Number(settings.steps) : 20) : (Number(settings.steps) || 8);
+    const cfg = isDetail ? 3.5 : (Number(settings.cfg) || 1.0);
+    const negPrompt = isDetail ? NEGATIVE_DETAIL_PROMPT : '';
+
+    const teInputs = {
+        clip: ['3', 0],
+        prompt: promptText,
+        negative_prompt: negPrompt,
+        resolution: res,
+    };
+    if (isEdit) {
+        // Attach VAE ONLY in In-Place Edit mode so `keep_vision=True` in New Scene mode
+        teInputs.vae = ['4', 0];
+    }
+
     const wf = {
         '3': {
             class_type: 'CLIPLoaderGGUF',
@@ -196,13 +407,7 @@ function buildWorkflow(uploadedNames, promptText, settings, dims) {
         },
         '5': {
             class_type: 'TextEncodeQwenImage21',
-            inputs: {
-                clip: ['3', 0],
-                vae: ['4', 0],
-                prompt: promptText,
-                negative_prompt: '',
-                resolution: res,
-            },
+            inputs: teInputs,
         },
         '9': {
             class_type: 'EmptyLatentImage',
@@ -218,18 +423,10 @@ function buildWorkflow(uploadedNames, promptText, settings, dims) {
                 unet_name: settings.unetName,
             },
         },
-        '11': {
-            class_type: 'LoraLoaderModelOnly',
-            inputs: {
-                model: ['10', 0],
-                lora_name: settings.loraName,
-                strength_model: 1.0,
-            },
-        },
         '12': {
             class_type: 'QwenImage21Cache',
             inputs: {
-                model: ['11', 0],
+                model: isDetail ? ['10', 0] : ['11', 0],
                 device: 'auto',
                 dtype: 'default',
             },
@@ -252,8 +449,8 @@ function buildWorkflow(uploadedNames, promptText, settings, dims) {
                 negative: ['5', 1],
                 latent_image: ['9', 0],
                 seed,
-                steps: Number(settings.steps) || 8,
-                cfg: Number(settings.cfg) || 1.0,
+                steps,
+                cfg,
                 sampler_name: 'euler',
                 scheduler: 'simple',
                 denoise: 1.0,
@@ -270,10 +467,21 @@ function buildWorkflow(uploadedNames, promptText, settings, dims) {
             class_type: 'SaveImage',
             inputs: {
                 images: ['15', 0],
-                filename_prefix: 'tauritavern_refpicker',
+                filename_prefix: isEdit ? 'tauritavern_ig_edit' : 'tauritavern_ig_scene',
             },
         },
     };
+
+    if (!isDetail) {
+        wf['11'] = {
+            class_type: 'LoraLoaderModelOnly',
+            inputs: {
+                model: ['10', 0],
+                lora_name: settings.loraName,
+                strength_model: 1.0,
+            },
+        };
+    }
 
     uploadedNames.forEach((fname, idx) => {
         const loadId = String(100 + idx * 2);
@@ -303,7 +511,7 @@ async function queueAndWait(baseUrl, workflow, onStatus) {
     });
     if (!res.ok) {
         const txt = await res.text().catch(() => '');
-        throw new Error(`Queue failed (${res.status}): ${txt.slice(0, 240)}`);
+        throw new Error(`Queue failed (${res.status}): ${txt.slice(0, 260)}`);
     }
     const { prompt_id } = await res.json();
     if (!prompt_id) throw new Error('ComfyUI did not return a prompt_id.');
@@ -322,7 +530,7 @@ async function queueAndWait(baseUrl, workflow, onStatus) {
         if (!entry) continue;
 
         if (entry.status?.status_str === 'error') {
-            const errMsg = JSON.stringify(entry.status.messages || 'Unknown ComfyUI error').slice(0, 300);
+            const errMsg = JSON.stringify(entry.status.messages || 'Unknown ComfyUI error').slice(0, 320);
             throw new Error(`ComfyUI error: ${errMsg}`);
         }
 
@@ -337,189 +545,375 @@ async function queueAndWait(baseUrl, workflow, onStatus) {
                 });
                 const imgRes = await fetch(`${baseUrl}/view?${params.toString()}`);
                 if (!imgRes.ok) throw new Error(`Failed to fetch output image (${imgRes.status})`);
-                const blob = await imgRes.blob();
-                return blob;
+                return await imgRes.blob();
             }
         }
     }
     throw new Error('Cancelled.');
 }
 
-async function insertImageIntoChat(dataUrl) {
-    const ctx = getCtx();
-    if (!ctx) return false;
-
-    const charName = ctx.name2 || 'Assistant';
-    const messageText = '';
-    const extra = {
-        image: dataUrl,
-        title: 'Generated via ComfyUI Ref Picker',
-    };
-
-    const msg = {
-        name: charName,
-        is_user: false,
-        is_system: false,
-        send_date: new Date().toISOString(),
-        mes: messageText,
-        extra,
-    };
-
-    if (Array.isArray(ctx.chat)) {
-        ctx.chat.push(msg);
-        if (typeof ctx.addOneMessage === 'function') {
-            ctx.addOneMessage(msg);
-        }
-        if (typeof ctx.saveChat === 'function') {
-            await ctx.saveChat();
-        }
-        return true;
-    }
-    return false;
+async function testComfyConnection(baseUrl) {
+    const clean = normalizeBaseUrl(baseUrl);
+    if (!clean) throw new Error('Enter a ComfyUI URL first.');
+    const res = await fetch(`${clean}/system_stats`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    const dev = data?.devices?.[0];
+    const vramGB = dev?.vram_total ? (dev.vram_total / (1024 ** 3)).toFixed(1) : '?';
+    return `${dev?.name || 'GPU'} (${vramGB} GB VRAM) · ComfyUI ${data?.system?.comfyui_version || ''}`;
 }
 
-function getLastChatText() {
-    const ctx = getCtx();
-    if (!ctx?.chat?.length) return '';
-    for (let i = ctx.chat.length - 1; i >= 0; i--) {
-        const m = ctx.chat[i];
-        if (m && typeof m.mes === 'string' && m.mes.trim()) {
-            return m.mes.trim();
-        }
-    }
-    return '';
-}
-
+// --- Safe LLM Helper (uses generateRaw first so Chutes never rejects empty messages[]) ---
 function stripAgeMentions(text) {
     return String(text || '')
         .replace(/\b\d{1,2}[\s-]*(year[s]?[\s-]*old|yr[s]?[\s-]*old|y\.?o\.?)\b/gi, '')
         .replace(/\b(in\s+(her|his|their)\s+(early|mid|late)?\s*(teens|twenties|thirties|forties|fifties|\d0s))\b/gi, '')
-        .replace(/\b(aged?\s+\d{1,2}|teenage[r]?|adolescent|youthful|young|elderly|middle-aged)\b/gi, '')
+        .replace(/\b(aged?\s+\d{1,2}|teenage[r]?|adolescent|youthful|young|elderly|middle-aged|minor|girl|boy)\b/gi, '')
         .replace(/\s{2,}/g, ' ')
         .replace(/\s+,/g, ',')
         .trim();
 }
 
-async function generateDetailedPromptFromChat(onStatus = () => {}) {
-    const last = getLastChatText();
-    const cleanLast = last.replace(/\*+/g, '').replace(/\s+/g, ' ').trim().slice(0, 500);
-    const fallback = cleanLast
-        ? `Place the person from the reference image in this new scene: ${cleanLast}. Change the background, lighting, pose, and outfit to match the scene. Keep her exact face and glasses unchanged from the reference image.`
-        : `Place the person from the reference image in a cozy sunlit room, relaxing in casual clothes with warm natural window light. Change the background, pose, and outfit. Keep her exact face and glasses unchanged from the reference image.`;
+function cleanJsonBlock(raw) {
+    let s = String(raw || '').trim();
+    const fenced = s.match(/```(?:json)?\s*([\s\S]*?)```/i);
+    if (fenced) s = fenced[1].trim();
+    const start = s.indexOf('{');
+    const end = s.lastIndexOf('}');
+    if (start >= 0 && end > start) s = s.slice(start, end + 1);
+    return JSON.parse(s);
+}
+
+async function callLLM(systemPrompt, userPrompt, responseLength = 420) {
     const ctx = getCtx();
-    if (!ctx || typeof ctx.generateQuietPrompt !== 'function') {
-        return stripAgeMentions(fallback);
+    if (!ctx) throw new Error('TauriTavern context unavailable.');
+
+    const attempts = [];
+    if (typeof ctx.generateRaw === 'function') {
+        attempts.push(() => ctx.generateRaw({
+            prompt: userPrompt,
+            systemPrompt,
+            responseLength,
+            trimNames: false,
+        }));
+        attempts.push(() => ctx.generateRaw(userPrompt, undefined, false, false, systemPrompt, responseLength));
     }
-
-    const instruction =
-        `Write ONE vivid, direct photographic image-edit prompt strictly in ENGLISH based ONLY on the single message below (ignore any earlier messages or character bio).
-Rules:
-- Start with: "Place the person from the reference image..."
-- NEVER mention age, numbers of years, "young", "teen", "in her 20s", ethnicity, skin tone, face shape, eyes, nose, lips, hair, or describe/change her glasses — her face and glasses must stay 100% identical to the reference image.
-- Describe the NEW scene concretely in 2 to 4 natural sentences: exact action, pose, body language, hand placement, expression, gaze direction, NEW outfit appropriate to the situation, NEW background/location, camera framing (waist-up or medium shot), and lighting.
-- Make sure the prompt clearly changes the background, pose, and clothing to the new scene so it does NOT stay on the original reference photo.
-- End with: "Keep her exact face and glasses identical to the reference image."
-- Output ONLY the English prompt, nothing else.
-
-Message:
-${cleanLast || '(casual everyday moment)'}`;
-
-    const attempts = [
-        () => ctx.generateQuietPrompt({ quietPrompt: instruction, skipWIAN: true, quietToLoud: false }),
-        () => ctx.generateQuietPrompt(instruction, false, true),
-        () => ctx.generateQuietPrompt(instruction),
-    ];
+    if (typeof ctx.generateQuietPrompt === 'function') {
+        const combined = `${systemPrompt}\n\n${userPrompt}`;
+        attempts.push(() => ctx.generateQuietPrompt({ quietPrompt: combined, skipWIAN: true, quietToLoud: false }));
+        attempts.push(() => ctx.generateQuietPrompt(combined, false, true));
+    }
 
     let lastErr = null;
     for (const run of attempts) {
         try {
-            const expanded = await run();
-            const clean = stripAgeMentions(
-                String(expanded || '').replace(/^["'`]+|["'`]+$/g, '').trim()
-            );
-            if (clean.length > 20) {
-                return clean;
-            }
-        } catch (e) {
-            lastErr = e;
+            const out = await run();
+            const text = String(out || '').trim();
+            if (text.length > 0) return text;
+        } catch (err) {
+            lastErr = err;
         }
     }
-
-    console.warn('[ComfyUI Ref Picker] generateQuietPrompt failed:', lastErr);
-    return stripAgeMentions(fallback);
+    throw new Error(lastErr?.message || 'LLM returned an empty response. Check API connection.');
 }
 
-let isAutoGenerating = false;
+function getLastChatSnippet(maxMsgs = 4) {
+    const ctx = getCtx();
+    if (!ctx?.chat?.length) return '';
+    const slice = ctx.chat
+        .slice(-maxMsgs)
+        .filter((m) => m && typeof m.mes === 'string' && m.mes.trim())
+        .map((m) => `${m.is_user ? 'User' : (m.name || 'Character')}: ${m.mes.replace(/\*+/g, '').trim().slice(0, 350)}`);
+    return slice.join('\n');
+}
 
-async function runGenerationPipeline(promptText, onStatus = () => {}) {
+function getLastCharMessage() {
+    const ctx = getCtx();
+    if (!ctx?.chat?.length) return '';
+    for (let i = ctx.chat.length - 1; i >= 0; i--) {
+        const m = ctx.chat[i];
+        if (m && !m.is_user && !m.is_system && typeof m.mes === 'string' && m.mes.trim()) {
+            return m.mes.replace(/\*+/g, '').trim().slice(0, 500);
+        }
+    }
+    return '';
+}
+
+async function generateImagePrompt({ ideaText = '', expression = '', genMode = 'new_scene', refCount = 1 }) {
+    const refsTag = refCount > 1 ? '<image1> and <image2>' : '<image1>';
+    const expHint = expression ? `MANDATORY facial expression: ${expression}.` : 'Choose a clear, vivid, natural facial expression that fits the moment.';
+
+    const isEdit = genMode === 'edit';
+    const sys = isEdit
+        ? `You write strict imperative image-edit instructions in ENGLISH for Qwen-Image-2.1. Never mention age, ethnicity, skin tone, face shape, eye color, nose, lips, hair, or alter the glasses. Output ONLY the edit prompt.`
+        : `You write vivid, candid photographic image generation prompts in ENGLISH for Qwen-Image-2.1 with subject reference ${refsTag}. Never mention age, ethnicity, skin tone, face shape, eye color, nose, lips, hair, or alter the glasses. Output ONLY the prompt.`;
+
+    const sceneSource = ideaText.trim() || getLastCharMessage() || 'taking a candid casual selfie at a cozy sunlit cafe with an iced drink';
+
+    const user = isEdit
+        ? `Write a concise, imperative 4-part edit order strictly in ENGLISH for this scene:
+"${sceneSource}"
+
+Rules:
+1. Start with explicit operations: "Change her expression to ... Change her pose to ... Replace her outfit with ... Replace the background with ..."
+2. ${expHint}
+3. Describe natural situation-appropriate clothing (do NOT only swap a hijab color — rewrite the outfit, pose, lighting, and location cleanly).
+4. NEVER mention age, numbers of years, "young", "teen", "in her 20s", ethnicity, skin tone, face shape, eyes, nose, lips, hair, or describe/redesign her glasses.
+5. End with: "Preserve her exact face and glasses from ${refsTag} without altering her facial structure or glasses frame."`
+        : `Write ONE vivid candid photographic prompt strictly in ENGLISH placing the exact person from ${refsTag} into this brand-new scene:
+"${sceneSource}"
+
+Rules:
+1. Start with: "A candid natural photograph of the exact person from ${refsTag}..."
+2. ${expHint} Describe exact micro-expression (mouth shape, smile, brow position, gaze direction) clearly!
+3. Describe a completely NEW pose, body angle, hand placement, camera framing (close-up / waist-up / medium selfie shot), and authentic lighting.
+4. Choose a NEW outfit that fits the moment/location naturally (don't default to copying the reference outfit or only changing the hijab).
+5. Rich real-world background details, authentic phone/35mm candid look, shallow depth of field.
+6. NEVER mention age, numbers of years, "young", "teen", "in her 20s", ethnicity, skin tone, face shape, eye color, nose, lips, hair color/style, or redesign her glasses.
+7. End with: "Keep her exact face, facial identity, and glasses identical to ${refsTag}."`;
+
+    try {
+        const raw = await callLLM(sys, user, 320);
+        const cleaned = stripAgeMentions(raw.replace(/^["'`]+|["'`]+$/g, '').trim());
+        if (cleaned.length > 20) return cleaned;
+    } catch (err) {
+        state.lastError = err.message;
+        console.warn('[CharGram] generateImagePrompt fallback:', err);
+    }
+
+    const fallbackExp = expression ? `with a ${expression}` : 'with a warm natural expression';
+    return stripAgeMentions(
+        isEdit
+            ? `Change her pose and expression to ${sceneSource} ${fallbackExp}. Replace her outfit and background completely to fit the moment with natural lighting. Preserve her exact face and glasses from ${refsTag} without altering her facial structure or glasses frame.`
+            : `A candid natural photograph of the exact person from ${refsTag} ${fallbackExp}, in this scene: ${sceneSource}. Authentic outfit fitting the setting, natural pose, realistic lighting, casual smartphone/35mm photography look with shallow depth of field. Keep her exact face, facial identity, and glasses identical to ${refsTag}.`
+    );
+}
+
+async function generatePostBundleWithGemma(customDirection = '') {
+    const info = getCharInfo();
+    const snippet = getLastChatSnippet(4);
+    const sys = `You manage ${info.name}'s Instagram account. Return ONLY valid JSON (no markdown, no explanation) with keys:
+- "idea": concrete visual scene idea in ENGLISH for a realistic photo (pose, expression, outfit, location, lighting; NO age or facial feature descriptions).
+- "caption": natural, authentic Instagram caption in ${info.name}'s voice (1-2 short sentences + optional 1-3 hashtags).
+- "location": short realistic location label (2-4 words).
+- "format": either "post" or "story".
+- "expression": short exact facial expression description in English.`;
+
+    const user = customDirection
+        ? `User direction for what ${info.name} is posting: "${customDirection}"\nOptional mood context:\n${snippet || '(none)'}`
+        : `Create one fresh, natural Instagram post or story idea based on ${info.name}'s current mood/chat:\n${snippet || '(relaxed everyday moment)'}`;
+
+    const raw = await callLLM(sys, user, 420);
+    const obj = cleanJsonBlock(raw);
+    return {
+        idea: stripAgeMentions(obj.idea || customDirection || 'smiling casually with coffee by a sunlit window'),
+        caption: String(obj.caption || '').trim(),
+        location: String(obj.location || '').trim(),
+        format: obj.format === 'story' ? 'story' : 'post',
+        expression: String(obj.expression || '').trim(),
+    };
+}
+
+async function generateStatusNoteWithGemma() {
+    const info = getCharInfo();
+    const snippet = getLastChatSnippet(3);
+    const sys = `You write a very short Instagram Note status bubble (max 55 characters, natural casual tone, 0-1 emoji) from ${info.name}. Output ONLY the note text, no quotes.`;
+    const user = `Write ${info.name}'s current Instagram status note based on this vibe:\n${snippet || '(chill everyday mood)'}`;
+    const raw = await callLLM(sys, user, 80);
+    return String(raw || '').replace(/^["'`]+|["'`]+$/g, '').trim().slice(0, 60);
+}
+
+async function generateBioWithGemma() {
+    const info = getCharInfo();
+    const sys = `Write a short, authentic Instagram bio (1-2 short lines, max 120 chars) for ${info.name}. Output ONLY the bio.`;
+    const raw = await callLLM(sys, `Character name: ${info.name}. Context:\n${getLastChatSnippet(2) || '(everyday lifestyle)'}`, 120);
+    return String(raw || '').replace(/^["'`]+|["'`]+$/g, '').trim().slice(0, 150);
+}
+
+async function generateAiCommentsForPost(post, userComment = '') {
+    const info = getCharInfo();
+    const sys = `Generate realistic Instagram comments strictly as a JSON object: {"comments": [{"author": "handle", "text": "comment"}]}. Keep comments short, casual, and authentic (no quotes around JSON).`;
+    const user = userComment
+        ? `${info.name} (@${info.handle}) posted a photo with caption: "${post.caption}".\nA follower commented: "${userComment}".\nWrite 1 short in-character reply from "${info.handle}" responding directly to that comment.`
+        : `${info.name} (@${info.handle}) posted a photo at "${post.location || 'nearby'}" with caption: "${post.caption}".\nWrite 2 short, friendly casual comments from different mutual friends (make up realistic lowercase handles).`;
+    const raw = await callLLM(sys, user, 220);
+    const obj = cleanJsonBlock(raw);
+    return Array.isArray(obj.comments) ? obj.comments.filter((c) => c && c.text) : [];
+}
+
+// --- Core ComfyUI Generation Pipeline ---
+async function executeComfyGeneration({ refIds, promptText, formatPreset, genMode, qualityMode, onStatus = () => {} }) {
     const settings = getSettings();
     const baseUrl = normalizeBaseUrl(settings.comfyUrl);
-    if (!baseUrl) throw new Error('ComfyUI URL is not set.');
+    if (!baseUrl) throw new Error('Set your ComfyUI URL in Settings first.');
 
-    if (!state.library.length) {
-        state.library = await dbLoadAll();
-    }
-    const selIds = (state.selectedIds.length ? state.selectedIds : (settings.selectedIds || []))
-        .filter((id) => state.library.some((x) => x.id === id))
-        .slice(0, MAX_REFS);
-    if (!selIds.length) throw new Error('No reference image selected.');
+    if (!state.library.length) state.library = await dbLoadAllImages();
+    const chosen = (refIds || []).filter((id) => state.library.some((x) => x.id === id)).slice(0, MAX_REFS);
+    if (!chosen.length) throw new Error('Add & select at least 1 reference photo first.');
 
     const uploadedNames = [];
-    let firstDims = null;
-    for (let i = 0; i < selIds.length; i++) {
-        const id = selIds[i];
+    let firstImgDims = null;
+    for (let i = 0; i < chosen.length; i++) {
+        const id = chosen[i];
         const item = state.library.find((x) => x.id === id);
-        if (!item) continue;
-        onStatus(`Uploading reference ${i + 1}/${selIds.length} (${item.name || 'image'})...`);
+        onStatus(`Uploading ref ${i + 1}/${chosen.length} (${item.name || 'image'})...`);
         const dataUrl = state.editedDataUrls[id] || item.dataUrl;
-        if (!firstDims) {
+        if (!firstImgDims) {
             try {
                 const imgEl = await loadImageEl(dataUrl);
-                firstDims = computeTargetDims(imgEl.width, imgEl.height, Number(settings.resolution) || 1024);
+                firstImgDims = { w: imgEl.width, h: imgEl.height };
             } catch (_) {}
         }
         const blob = dataUrlToBlob(dataUrl);
         const nonce = Math.random().toString(36).slice(2, 7);
-        const remoteName = `tt_ref_${i + 1}_${Date.now()}_${nonce}.png`;
+        const remoteName = `ig_ref_${i + 1}_${Date.now()}_${nonce}.png`;
         const savedName = await uploadImageToComfy(baseUrl, blob, remoteName);
         uploadedNames.push(savedName);
     }
 
-    onStatus(`Running ComfyUI with [${uploadedNames.join(', ')}]...`);
-    const workflow = buildWorkflow(uploadedNames, promptText, settings, firstDims);
+    const activeMode = genMode || settings.genMode || 'new_scene';
+    const activeQuality = qualityMode || settings.qualityMode || 'turbo';
+    const preset = FORMAT_PRESETS[formatPreset || settings.formatPreset || 'post'] || FORMAT_PRESETS.post;
+    const dims = activeMode === 'edit' && firstImgDims
+        ? computeEditDims(firstImgDims.w, firstImgDims.h, Number(settings.resolution) || 1024)
+        : { width: preset.width, height: preset.height };
+
+    onStatus(`Running ${activeMode === 'edit' ? 'In-Place Edit' : 'New Scene'} (${activeQuality === 'detail' ? 'High Detail' : 'Turbo'}) at ${dims.width}×${dims.height}...`);
+    const workflow = buildWorkflow(uploadedNames, promptText, settings, dims, {
+        genMode: activeMode,
+        qualityMode: activeQuality,
+    });
     const outBlob = await queueAndWait(baseUrl, workflow, onStatus);
     const outDataUrl = await blobToDataUrl(outBlob);
-    if (settings.sendToChat) {
-        await insertImageIntoChat(outDataUrl);
-    }
-    return { outDataUrl, uploadedNames, promptText };
+    return { outDataUrl, uploadedNames, dims, promptText };
 }
 
-async function handleAutoReply() {
+async function insertImageIntoChat(dataUrl, caption = '') {
+    const ctx = getCtx();
+    if (!ctx || !Array.isArray(ctx.chat)) return false;
+    const msg = {
+        name: ctx.name2 || 'Assistant',
+        is_user: false,
+        is_system: false,
+        send_date: new Date().toISOString(),
+        mes: caption || '',
+        extra: { image: dataUrl, title: 'CharGram Image' },
+    };
+    ctx.chat.push(msg);
+    if (typeof ctx.addOneMessage === 'function') ctx.addOneMessage(msg);
+    if (typeof ctx.saveChat === 'function') await ctx.saveChat();
+    return true;
+}
+
+// --- Autonomous Chat Integration ---
+async function handleChatReplyHook() {
     const settings = getSettings();
-    if (!settings.autoOnReply || isAutoGenerating) return;
-    if (!normalizeBaseUrl(settings.comfyUrl)) return;
-    const savedSel = settings.selectedIds || [];
-    if (!state.selectedIds.length && !savedSel.length) return;
+    const info = getCharInfo();
+    if (!settings.autoOnReply && !settings.autoPostEnabled && !settings.autoStatusEnabled) return;
 
-    isAutoGenerating = true;
-    try {
-        window.toastr?.info?.('ComfyUI Ref Picker: creating prompt & generating image...', 'Auto Image');
-        const prompt = settings.autoExpandPrompt
-            ? await generateDetailedPromptFromChat()
-            : `${getLastChatText()}\n\nKeep the character's face, hair, and identity identical to the reference image(s).`;
-        await runGenerationPipeline(prompt, () => {});
-        window.toastr?.success?.('Auto image added to chat!', 'ComfyUI Ref Picker');
-    } catch (err) {
-        window.toastr?.error?.(String(err?.message || err), 'ComfyUI Ref Picker');
-    } finally {
-        isAutoGenerating = false;
+    state.replyCounter += 1;
+
+    // 1) Auto-refresh status note occasionally
+    if (settings.autoStatusEnabled && state.replyCounter % 3 === 1) {
+        try {
+            const note = await generateStatusNoteWithGemma();
+            if (note) {
+                const ig = await loadIgData();
+                ig.profile.statusNote = note;
+                ig.profile.statusUpdatedAt = Date.now();
+                await saveIgData(ig);
+            }
+        } catch (_) {}
+    }
+
+    // 2) Auto-post / draft a Story or Post while chatting
+    const every = Math.max(2, Number(settings.autoPostEvery) || 4);
+    if (settings.autoPostEnabled && state.replyCounter % every === 0 && !state.isGenerating) {
+        if (!normalizeBaseUrl(settings.comfyUrl)) return;
+        if (!state.library.length) state.library = await dbLoadAllImages();
+        const refIds = (settings.selectedIds || []).filter((id) => state.library.some((x) => x.id === id));
+        if (!refIds.length && state.library.length) refIds.push(state.library[0].id);
+        if (!refIds.length) return;
+
+        state.isGenerating = true;
+        try {
+            window.toastr?.info?.(`${info.name} is creating a new Instagram update...`, 'CharGram');
+            const bundle = await generatePostBundleWithGemma('');
+            const prompt = await generateImagePrompt({
+                ideaText: bundle.idea,
+                expression: bundle.expression,
+                genMode: settings.genMode,
+                refCount: refIds.length,
+            });
+            const { outDataUrl } = await executeComfyGeneration({
+                refIds,
+                promptText: prompt,
+                formatPreset: bundle.format,
+                genMode: settings.genMode,
+                qualityMode: settings.qualityMode,
+            });
+            const ig = await loadIgData();
+            if (settings.autoPostBehavior === 'publish_story') {
+                ig.stories.unshift({ id: uid('story'), dataUrl: outDataUrl, caption: bundle.caption, prompt, createdAt: Date.now() });
+                window.toastr?.success?.(`${info.name} added a new Story!`, 'CharGram');
+            } else if (settings.autoPostBehavior === 'publish_post') {
+                ig.posts.unshift({
+                    id: uid('post'),
+                    dataUrl: outDataUrl,
+                    caption: bundle.caption,
+                    location: bundle.location,
+                    prompt,
+                    likes: Math.floor(20 + Math.random() * 90),
+                    liked: false,
+                    createdAt: Date.now(),
+                    comments: [],
+                });
+                window.toastr?.success?.(`${info.name} published a new Post!`, 'CharGram');
+            } else {
+                ig.drafts.unshift({
+                    id: uid('draft'),
+                    dataUrl: outDataUrl,
+                    caption: bundle.caption,
+                    location: bundle.location,
+                    prompt,
+                    format: bundle.format,
+                    createdAt: Date.now(),
+                });
+                window.toastr?.success?.(`New IG Draft ready for review!`, 'CharGram');
+            }
+            await saveIgData(ig);
+            if (document.getElementById('crp-ig-backdrop')) renderIgApp();
+        } catch (err) {
+            console.warn('[CharGram] Auto-post error:', err);
+        } finally {
+            state.isGenerating = false;
+        }
+        return;
+    }
+
+    // 3) Legacy auto-image directly in chat if toggled on
+    if (settings.autoOnReply && !state.isGenerating && normalizeBaseUrl(settings.comfyUrl)) {
+        if (!state.library.length) state.library = await dbLoadAllImages();
+        const refIds = (settings.selectedIds || []).filter((id) => state.library.some((x) => x.id === id));
+        if (!refIds.length) return;
+        state.isGenerating = true;
+        try {
+            const prompt = await generateImagePrompt({ ideaText: '', genMode: settings.genMode, refCount: refIds.length });
+            const { outDataUrl } = await executeComfyGeneration({ refIds, promptText: prompt, formatPreset: 'post' });
+            await insertImageIntoChat(outDataUrl);
+        } catch (err) {
+            window.toastr?.error?.(String(err?.message || err), 'CharGram');
+        } finally {
+            state.isGenerating = false;
+        }
     }
 }
 
-// --- Interactive Crop / Lasso / Resize Editor ---
-function mountEditor(container, sourceDataUrl, onApply, onCancel) {
-    let mode = 'lasso'; // 'lasso' | 'crop'
+// --- Lasso / Crop / Resize Editor Modal ---
+function openEditorModal(item, onDone) {
+    document.getElementById('crp-modal-backdrop')?.remove();
+    const sourceDataUrl = state.editedDataUrls[item.id] || item.dataUrl;
+    let mode = 'crop';
     let resizeMax = 1024;
     let workingImg = null;
     let points = [];
@@ -527,119 +921,97 @@ function mountEditor(container, sourceDataUrl, onApply, onCancel) {
     let cropEnd = null;
     let isDrawing = false;
 
-    container.innerHTML = `
-        <div class="crp-editor-wrap">
-            <div class="crp-row" style="width:100%; justify-content:space-between;">
-                <div class="crp-row">
-                    <button type="button" class="crp-btn crp-btn-active" data-mode="lasso">Lasso</button>
-                    <button type="button" class="crp-btn" data-mode="crop">Crop Box</button>
-                    <button type="button" class="crp-btn" id="crp-ed-clear">Clear Selection</button>
-                </div>
-                <div class="crp-row">
-                    <span class="crp-label" style="margin:0;">Resize max:</span>
-                    <select class="crp-select" id="crp-ed-resize">
-                        <option value="0">Original</option>
-                        <option value="512">512 px</option>
-                        <option value="768">768 px</option>
-                        <option value="1024" selected>1024 px</option>
-                        <option value="1280">1280 px</option>
-                    </select>
-                </div>
+    const backdrop = document.createElement('div');
+    backdrop.id = 'crp-modal-backdrop';
+    backdrop.innerHTML = `
+        <div id="crp-modal">
+            <div class="crp-header">
+                <h3>Edit Reference (Lasso / Crop / Resize)</h3>
+                <button class="crp-close" id="crp-ed-close">&times;</button>
             </div>
-            <div class="crp-canvas-box">
-                <canvas id="crp-editor-canvas"></canvas>
-            </div>
-            <div class="crp-row" style="width:100%; justify-content:space-between;">
-                <span style="font-size:11px; color:#9aa3b2;">Drag on the image to draw a lasso or crop box (leave empty to only resize).</span>
-                <div class="crp-row">
-                    <button type="button" class="crp-btn" id="crp-ed-cancel">Cancel</button>
-                    <button type="button" class="crp-btn crp-btn-primary" id="crp-ed-apply">Apply Edit</button>
+            <div class="crp-body">
+                <div class="crp-editor-wrap">
+                    <div class="crp-row-between" style="width:100%;">
+                        <div class="crp-row">
+                            <button type="button" class="crp-btn crp-btn-sm crp-btn-active" data-mode="crop">Crop Box</button>
+                            <button type="button" class="crp-btn crp-btn-sm" data-mode="lasso">Lasso</button>
+                            <button type="button" class="crp-btn crp-btn-sm" id="crp-ed-clear">Clear</button>
+                        </div>
+                        <div class="crp-row">
+                            <span style="font-size:12px;color:#a8a8a8;">Resize:</span>
+                            <select class="crp-select" id="crp-ed-resize" style="width:auto;padding:5px 8px;">
+                                <option value="0">Original</option>
+                                <option value="512">512px</option>
+                                <option value="768">768px</option>
+                                <option value="1024" selected>1024px</option>
+                                <option value="1280">1280px</option>
+                            </select>
+                        </div>
+                    </div>
+                    <div class="crp-canvas-box">
+                        <canvas id="crp-editor-canvas"></canvas>
+                    </div>
+                    <div class="crp-row-between" style="width:100%;">
+                        <span style="font-size:11px;color:#8e8e8e;">Tip: loose head-and-shoulders crop preserves glasses & face best.</span>
+                        <div class="crp-row">
+                            <button type="button" class="crp-btn crp-btn-sm" id="crp-ed-revert">Revert Original</button>
+                            <button type="button" class="crp-btn crp-btn-sm crp-btn-primary" id="crp-ed-apply">Apply</button>
+                        </div>
+                    </div>
                 </div>
             </div>
         </div>
     `;
+    document.body.appendChild(backdrop);
 
-    const canvas = container.querySelector('#crp-editor-canvas');
-    const ctx2d = canvas.getContext('2d');
-    const modeBtns = container.querySelectorAll('[data-mode]');
-    const resizeSel = container.querySelector('#crp-ed-resize');
+    const canvas = backdrop.querySelector('#crp-editor-canvas');
+    const c2d = canvas.getContext('2d');
 
-    function redraw() {
+    const redraw = () => {
         if (!workingImg) return;
-        ctx2d.clearRect(0, 0, canvas.width, canvas.height);
-        ctx2d.drawImage(workingImg, 0, 0, canvas.width, canvas.height);
-
+        c2d.clearRect(0, 0, canvas.width, canvas.height);
+        c2d.drawImage(workingImg, 0, 0, canvas.width, canvas.height);
         if (mode === 'lasso' && points.length > 1) {
-            ctx2d.save();
-            ctx2d.strokeStyle = '#5b8cff';
-            ctx2d.fillStyle = 'rgba(91, 140, 255, 0.20)';
-            ctx2d.lineWidth = Math.max(2, canvas.width / 250);
-            ctx2d.beginPath();
-            ctx2d.moveTo(points[0].x, points[0].y);
-            for (let i = 1; i < points.length; i++) ctx2d.lineTo(points[i].x, points[i].y);
-            if (!isDrawing && points.length > 2) {
-                ctx2d.closePath();
-                ctx2d.fill();
-            }
-            ctx2d.stroke();
-            ctx2d.restore();
+            c2d.save();
+            c2d.strokeStyle = '#0095f6';
+            c2d.fillStyle = 'rgba(0,149,246,0.20)';
+            c2d.lineWidth = Math.max(2, canvas.width / 250);
+            c2d.beginPath();
+            c2d.moveTo(points[0].x, points[0].y);
+            for (let i = 1; i < points.length; i++) c2d.lineTo(points[i].x, points[i].y);
+            if (!isDrawing && points.length > 2) { c2d.closePath(); c2d.fill(); }
+            c2d.stroke();
+            c2d.restore();
         } else if (mode === 'crop' && cropStart && cropEnd) {
             const x = Math.min(cropStart.x, cropEnd.x);
             const y = Math.min(cropStart.y, cropEnd.y);
             const w = Math.abs(cropEnd.x - cropStart.x);
             const h = Math.abs(cropEnd.y - cropStart.y);
-            ctx2d.save();
-            ctx2d.fillStyle = 'rgba(0,0,0,0.45)';
-            ctx2d.fillRect(0, 0, canvas.width, canvas.height);
-            ctx2d.clearRect(x, y, w, h);
-            ctx2d.drawImage(workingImg, x, y, w, h, x, y, w, h);
-            ctx2d.strokeStyle = '#5b8cff';
-            ctx2d.lineWidth = Math.max(2, canvas.width / 250);
-            ctx2d.strokeRect(x, y, w, h);
-            ctx2d.restore();
+            c2d.save();
+            c2d.fillStyle = 'rgba(0,0,0,0.5)';
+            c2d.fillRect(0, 0, canvas.width, canvas.height);
+            c2d.clearRect(x, y, w, h);
+            c2d.drawImage(workingImg, x, y, w, h, x, y, w, h);
+            c2d.strokeStyle = '#0095f6';
+            c2d.lineWidth = Math.max(2, canvas.width / 250);
+            c2d.strokeRect(x, y, w, h);
+            c2d.restore();
         }
-    }
+    };
 
-    function getPt(e) {
+    const getPt = (e) => {
         const rect = canvas.getBoundingClientRect();
-        const clientX = e.touches ? e.touches[0].clientX : e.clientX;
-        const clientY = e.touches ? e.touches[0].clientY : e.clientY;
-        const scaleX = canvas.width / rect.width;
-        const scaleY = canvas.height / rect.height;
+        const cx = e.touches ? e.touches[0].clientX : e.clientX;
+        const cy = e.touches ? e.touches[0].clientY : e.clientY;
         return {
-            x: Math.max(0, Math.min(canvas.width, (clientX - rect.left) * scaleX)),
-            y: Math.max(0, Math.min(canvas.height, (clientY - rect.top) * scaleY)),
+            x: Math.max(0, Math.min(canvas.width, (cx - rect.left) * (canvas.width / rect.width))),
+            y: Math.max(0, Math.min(canvas.height, (cy - rect.top) * (canvas.height / rect.height))),
         };
-    }
+    };
 
-    const startDraw = (e) => {
-        e.preventDefault();
-        isDrawing = true;
-        const pt = getPt(e);
-        if (mode === 'lasso') {
-            points = [pt];
-        } else {
-            cropStart = pt;
-            cropEnd = pt;
-        }
-        redraw();
-    };
-    const moveDraw = (e) => {
-        if (!isDrawing) return;
-        e.preventDefault();
-        const pt = getPt(e);
-        if (mode === 'lasso') {
-            points.push(pt);
-        } else {
-            cropEnd = pt;
-        }
-        redraw();
-    };
-    const endDraw = () => {
-        if (!isDrawing) return;
-        isDrawing = false;
-        redraw();
-    };
+    const startDraw = (e) => { e.preventDefault(); isDrawing = true; const pt = getPt(e); if (mode === 'lasso') points = [pt]; else { cropStart = pt; cropEnd = pt; } redraw(); };
+    const moveDraw = (e) => { if (!isDrawing) return; e.preventDefault(); const pt = getPt(e); if (mode === 'lasso') points.push(pt); else cropEnd = pt; redraw(); };
+    const endDraw = () => { if (!isDrawing) return; isDrawing = false; redraw(); };
 
     canvas.addEventListener('mousedown', startDraw);
     window.addEventListener('mousemove', moveDraw);
@@ -648,62 +1020,42 @@ function mountEditor(container, sourceDataUrl, onApply, onCancel) {
     window.addEventListener('touchmove', moveDraw, { passive: false });
     window.addEventListener('touchend', endDraw);
 
-    const cleanup = () => {
+    const close = () => {
         window.removeEventListener('mousemove', moveDraw);
         window.removeEventListener('mouseup', endDraw);
         window.removeEventListener('touchmove', moveDraw);
         window.removeEventListener('touchend', endDraw);
+        backdrop.remove();
     };
 
-    modeBtns.forEach((btn) => {
-        btn.addEventListener('click', () => {
-            mode = btn.dataset.mode;
-            modeBtns.forEach((b) => b.classList.toggle('crp-btn-active', b === btn));
-            points = [];
-            cropStart = null;
-            cropEnd = null;
-            redraw();
+    backdrop.querySelector('#crp-ed-close').addEventListener('click', close);
+    backdrop.addEventListener('click', (e) => { if (e.target === backdrop) close(); });
+    backdrop.querySelectorAll('[data-mode]').forEach((b) => {
+        b.addEventListener('click', () => {
+            mode = b.dataset.mode;
+            backdrop.querySelectorAll('[data-mode]').forEach((x) => x.classList.toggle('crp-btn-active', x === b));
+            points = []; cropStart = null; cropEnd = null; redraw();
         });
     });
-
-    resizeSel.addEventListener('change', () => {
-        resizeMax = Number(resizeSel.value) || 0;
+    backdrop.querySelector('#crp-ed-resize').addEventListener('change', (e) => { resizeMax = Number(e.target.value) || 0; });
+    backdrop.querySelector('#crp-ed-clear').addEventListener('click', () => { points = []; cropStart = null; cropEnd = null; redraw(); });
+    backdrop.querySelector('#crp-ed-revert').addEventListener('click', () => {
+        delete state.editedDataUrls[item.id];
+        close();
+        onDone?.();
     });
-
-    container.querySelector('#crp-ed-clear').addEventListener('click', () => {
-        points = [];
-        cropStart = null;
-        cropEnd = null;
-        redraw();
-    });
-
-    container.querySelector('#crp-ed-cancel').addEventListener('click', () => {
-        cleanup();
-        onCancel();
-    });
-
-    container.querySelector('#crp-ed-apply').addEventListener('click', () => {
+    backdrop.querySelector('#crp-ed-apply').addEventListener('click', () => {
         if (!workingImg) return;
-        let outCanvas = document.createElement('canvas');
-        let octx = outCanvas.getContext('2d');
-
+        let out = document.createElement('canvas');
+        const octx = out.getContext('2d');
         if (mode === 'lasso' && points.length > 2) {
             let minX = canvas.width, minY = canvas.height, maxX = 0, maxY = 0;
-            for (const p of points) {
-                minX = Math.min(minX, p.x);
-                minY = Math.min(minY, p.y);
-                maxX = Math.max(maxX, p.x);
-                maxY = Math.max(maxY, p.y);
-            }
-            const cw = Math.max(16, Math.round(maxX - minX));
-            const ch = Math.max(16, Math.round(maxY - minY));
-            outCanvas.width = cw;
-            outCanvas.height = ch;
+            points.forEach((p) => { minX = Math.min(minX, p.x); minY = Math.min(minY, p.y); maxX = Math.max(maxX, p.x); maxY = Math.max(maxY, p.y); });
+            out.width = Math.max(16, Math.round(maxX - minX));
+            out.height = Math.max(16, Math.round(maxY - minY));
             octx.beginPath();
             octx.moveTo(points[0].x - minX, points[0].y - minY);
-            for (let i = 1; i < points.length; i++) {
-                octx.lineTo(points[i].x - minX, points[i].y - minY);
-            }
+            for (let i = 1; i < points.length; i++) octx.lineTo(points[i].x - minX, points[i].y - minY);
             octx.closePath();
             octx.clip();
             octx.drawImage(workingImg, -minX, -minY, canvas.width, canvas.height);
@@ -712,277 +1064,990 @@ function mountEditor(container, sourceDataUrl, onApply, onCancel) {
             const y = Math.round(Math.min(cropStart.y, cropEnd.y));
             const w = Math.max(16, Math.round(Math.abs(cropEnd.x - cropStart.x)));
             const h = Math.max(16, Math.round(Math.abs(cropEnd.y - cropStart.y)));
-            outCanvas.width = w;
-            outCanvas.height = h;
+            out.width = w; out.height = h;
             octx.drawImage(workingImg, x, y, w, h, 0, 0, w, h);
         } else {
-            outCanvas.width = canvas.width;
-            outCanvas.height = canvas.height;
+            out.width = canvas.width; out.height = canvas.height;
             octx.drawImage(workingImg, 0, 0, canvas.width, canvas.height);
         }
-
-        // Resize if requested
         if (resizeMax > 0) {
-            const maxSide = Math.max(outCanvas.width, outCanvas.height);
-            if (maxSide !== resizeMax) {
-                const scale = resizeMax / maxSide;
+            const ms = Math.max(out.width, out.height);
+            if (ms !== resizeMax) {
+                const s = resizeMax / ms;
                 const rc = document.createElement('canvas');
-                rc.width = Math.max(32, Math.round((outCanvas.width * scale) / 8) * 8);
-                rc.height = Math.max(32, Math.round((outCanvas.height * scale) / 8) * 8);
-                rc.getContext('2d').drawImage(outCanvas, 0, 0, rc.width, rc.height);
-                outCanvas = rc;
+                rc.width = Math.max(32, Math.round((out.width * s) / 8) * 8);
+                rc.height = Math.max(32, Math.round((out.height * s) / 8) * 8);
+                rc.getContext('2d').drawImage(out, 0, 0, rc.width, rc.height);
+                out = rc;
             }
         }
-
-        cleanup();
-        onApply(outCanvas.toDataURL('image/png'));
+        state.editedDataUrls[item.id] = out.toDataURL('image/png');
+        close();
+        onDone?.();
     });
 
     loadImageEl(sourceDataUrl).then((img) => {
         workingImg = img;
-        const previewCap = 1400;
-        const scale = Math.min(1, previewCap / Math.max(img.width, img.height));
+        const scale = Math.min(1, 1400 / Math.max(img.width, img.height));
         canvas.width = Math.round(img.width * scale);
         canvas.height = Math.round(img.height * scale);
         redraw();
     });
 }
 
-// --- Main Picker Modal ---
-async function openPickerModal() {
-    document.getElementById('crp-modal-backdrop')?.remove();
-    const settings = getSettings();
-    state.library = await dbLoadAll();
+// --- Fullscreen Story Viewer ---
+function openStoryViewer(ig, startIdx = 0) {
+    if (!ig.stories.length) return;
+    document.getElementById('crp-story-viewer')?.remove();
+    let idx = Math.max(0, Math.min(ig.stories.length - 1, startIdx));
+    const avatarSrc = resolveProfileAvatar(ig);
 
+    const viewer = document.createElement('div');
+    viewer.id = 'crp-story-viewer';
+    document.body.appendChild(viewer);
+
+    const render = () => {
+        const st = ig.stories[idx];
+        if (!st) { viewer.remove(); return; }
+        viewer.innerHTML = `
+            <div class="crp-sv-frame">
+                <img class="crp-sv-img" src="${st.dataUrl}" alt="story" />
+                <div class="crp-sv-top">
+                    <div class="crp-sv-bars">
+                        ${ig.stories.map((_, i) => `<div class="crp-sv-bar"><i style="width:${i <= idx ? '100%' : '0%'}"></i></div>`).join('')}
+                    </div>
+                    <div class="crp-row-between">
+                        <div class="crp-row">
+                            ${avatarHtml(avatarSrc, ig.profile.displayName, 'crp-ig-post-avatar')}
+                            <div>
+                                <div class="crp-ig-post-handle">${escHtml(ig.profile.handle)}</div>
+                                <div class="crp-ig-post-loc">${timeAgo(st.createdAt)}</div>
+                            </div>
+                        </div>
+                        <div class="crp-row">
+                            <button class="crp-ig-icon-btn" id="crp-sv-del" title="Delete story"><i class="fa-solid fa-trash"></i></button>
+                            <button class="crp-ig-icon-btn" id="crp-sv-close">&times;</button>
+                        </div>
+                    </div>
+                </div>
+                <div class="crp-sv-tap-left" id="crp-sv-prev"></div>
+                <div class="crp-sv-tap-right" id="crp-sv-next"></div>
+                <div class="crp-sv-bottom">
+                    ${st.caption ? `<div class="crp-sv-caption">${escHtml(st.caption)}</div>` : ''}
+                    <div class="crp-row">
+                        <input class="crp-input" id="crp-sv-reply" placeholder="Reply to story (sends to chat)..." style="flex:1; border-radius:999px; background:rgba(0,0,0,0.6);" />
+                        <button class="crp-btn crp-btn-primary crp-btn-sm" id="crp-sv-send">Send</button>
+                    </div>
+                </div>
+            </div>
+        `;
+        viewer.querySelector('#crp-sv-close').addEventListener('click', () => viewer.remove());
+        viewer.querySelector('#crp-sv-prev').addEventListener('click', () => { if (idx > 0) { idx--; render(); } });
+        viewer.querySelector('#crp-sv-next').addEventListener('click', () => { if (idx < ig.stories.length - 1) { idx++; render(); } else viewer.remove(); });
+        viewer.querySelector('#crp-sv-del').addEventListener('click', async () => {
+            ig.stories.splice(idx, 1);
+            await saveIgData(ig);
+            if (!ig.stories.length) { viewer.remove(); renderIgApp(); return; }
+            idx = Math.min(idx, ig.stories.length - 1);
+            render();
+            renderIgApp();
+        });
+        viewer.querySelector('#crp-sv-send').addEventListener('click', async () => {
+            const val = viewer.querySelector('#crp-sv-reply').value.trim();
+            if (!val) return;
+            const ctx = getCtx();
+            if (ctx?.chat) {
+                const msg = {
+                    name: ctx.name1 || 'You',
+                    is_user: true,
+                    is_system: false,
+                    send_date: new Date().toISOString(),
+                    mes: `[Replied to ${ig.profile.handle}'s Story${st.caption ? ` "${st.caption}"` : ''}:] ${val}`,
+                };
+                ctx.chat.push(msg);
+                ctx.addOneMessage?.(msg);
+                await ctx.saveChat?.();
+                window.toastr?.success?.('Sent story reply to chat!', 'CharGram');
+                viewer.remove();
+            }
+        });
+    };
+    render();
+}
+
+// --- Post Detail Modal (from Profile Grid) ---
+function openPostDetailModal(ig, postId) {
+    const post = ig.posts.find((p) => p.id === postId);
+    if (!post) return;
+    document.getElementById('crp-modal-backdrop')?.remove();
     const backdrop = document.createElement('div');
     backdrop.id = 'crp-modal-backdrop';
     backdrop.innerHTML = `
         <div id="crp-modal">
             <div class="crp-header">
-                <h3>ComfyUI Ref Picker</h3>
-                <button class="crp-close" id="crp-close-btn" title="Close">&times;</button>
+                <h3>@${escHtml(ig.profile.handle)}</h3>
+                <button class="crp-close" id="crp-pd-close">&times;</button>
+            </div>
+            <div class="crp-body" style="padding:0;">
+                <div id="crp-pd-slot"></div>
+            </div>
+        </div>
+    `;
+    document.body.appendChild(backdrop);
+    backdrop.querySelector('#crp-pd-close').addEventListener('click', () => backdrop.remove());
+    backdrop.addEventListener('click', (e) => { if (e.target === backdrop) backdrop.remove(); });
+    const slot = backdrop.querySelector('#crp-pd-slot');
+    slot.appendChild(buildPostCardElement(ig, post, () => {
+        if (!ig.posts.some((p) => p.id === postId)) backdrop.remove();
+        renderIgApp();
+    }));
+}
+
+// --- Edit Profile Modal ---
+function openEditProfileModal(ig) {
+    document.getElementById('crp-modal-backdrop')?.remove();
+    const backdrop = document.createElement('div');
+    backdrop.id = 'crp-modal-backdrop';
+    backdrop.innerHTML = `
+        <div id="crp-modal">
+            <div class="crp-header">
+                <h3>Edit Profile</h3>
+                <button class="crp-close" id="crp-ep-close">&times;</button>
             </div>
             <div class="crp-body">
-                <div>
-                    <div class="crp-row" style="justify-content:space-between; margin-bottom:6px;">
-                        <span class="crp-label" style="margin:0;">Tap any photo to generate immediately (click <b>Edit</b> to lasso / crop / resize first)</span>
-                        <div class="crp-row">
-                            <input type="file" id="crp-file-input" accept="image/*" multiple style="display:none;" />
-                            <button type="button" class="crp-btn" id="crp-add-btn">+ Add Images</button>
-                            <button type="button" class="crp-btn crp-btn-danger" id="crp-cancel-gen-btn" style="display:none;">Cancel</button>
-                        </div>
-                    </div>
-                    <div class="crp-gallery" id="crp-gallery"></div>
+                <label class="crp-label">Display Name<input class="crp-input" id="crp-ep-name" value="${escHtml(ig.profile.displayName)}" /></label>
+                <label class="crp-label">Handle<input class="crp-input" id="crp-ep-handle" value="${escHtml(ig.profile.handle)}" /></label>
+                <label class="crp-label">Status Note (floating bubble)
+                    <input class="crp-input" id="crp-ep-note" maxlength="60" value="${escHtml(ig.profile.statusNote || '')}" />
+                </label>
+                <label class="crp-label">Bio<textarea class="crp-textarea" id="crp-ep-bio">${escHtml(ig.profile.bio || '')}</textarea></label>
+                <div class="crp-row">
+                    <label class="crp-label" style="flex:1;">Followers<input class="crp-input" id="crp-ep-followers" type="number" value="${Number(ig.profile.followers) || 0}" /></label>
+                    <label class="crp-label" style="flex:1;">Following<input class="crp-input" id="crp-ep-following" type="number" value="${Number(ig.profile.following) || 0}" /></label>
                 </div>
-
-                <div id="crp-editor-slot"></div>
-
-                <div class="crp-status" id="crp-status">Ready. Tap any image to generate immediately.</div>
-                <div class="crp-preview" id="crp-preview"></div>
+                <div>
+                    <span class="crp-label">Choose Profile Avatar from Reference Library</span>
+                    <div class="crp-gallery" id="crp-ep-avatars" style="max-height:130px;"></div>
+                </div>
+                <div class="crp-row-between">
+                    <button type="button" class="crp-btn crp-btn-sm" id="crp-ep-gen-bio">✨ AI Bio & Note (Gemma 4)</button>
+                    <button type="button" class="crp-btn crp-btn-primary" id="crp-ep-save">Save</button>
+                </div>
             </div>
         </div>
     `;
     document.body.appendChild(backdrop);
 
-    const gallery = backdrop.querySelector('#crp-gallery');
-    const editorSlot = backdrop.querySelector('#crp-editor-slot');
-    const fileInput = backdrop.querySelector('#crp-file-input');
-    const statusEl = backdrop.querySelector('#crp-status');
-    const previewEl = backdrop.querySelector('#crp-preview');
-    const cancelGenBtn = backdrop.querySelector('#crp-cancel-gen-btn');
+    let chosenAvatar = ig.profile.avatarRefId || '';
+    const avGrid = backdrop.querySelector('#crp-ep-avatars');
+    const drawAvatars = () => {
+        avGrid.innerHTML = `<div class="crp-thumb ${!chosenAvatar ? 'selected' : ''}" style="display:flex;align-items:center;justify-content:center;font-size:11px;color:#ccc;">Default</div>`;
+        avGrid.firstChild.addEventListener('click', () => { chosenAvatar = ''; drawAvatars(); });
+        state.library.forEach((item) => {
+            const d = document.createElement('div');
+            d.className = `crp-thumb ${chosenAvatar === item.id ? 'selected' : ''}`;
+            d.innerHTML = `<img src="${state.editedDataUrls[item.id] || item.dataUrl}" />`;
+            d.addEventListener('click', () => { chosenAvatar = item.id; drawAvatars(); });
+            avGrid.appendChild(d);
+        });
+    };
+    drawAvatars();
 
-    function setStatus(msg, cls = '') {
-        statusEl.textContent = msg;
-        statusEl.className = `crp-status ${cls}`.trim();
-    }
+    backdrop.querySelector('#crp-ep-close').addEventListener('click', () => backdrop.remove());
+    backdrop.addEventListener('click', (e) => { if (e.target === backdrop) backdrop.remove(); });
+    backdrop.querySelector('#crp-ep-gen-bio').addEventListener('click', async () => {
+        const b = backdrop.querySelector('#crp-ep-gen-bio');
+        b.disabled = true; b.textContent = 'Generating...';
+        try {
+            const [bio, note] = await Promise.all([generateBioWithGemma(), generateStatusNoteWithGemma()]);
+            if (bio) backdrop.querySelector('#crp-ep-bio').value = bio;
+            if (note) backdrop.querySelector('#crp-ep-note').value = note;
+        } catch (err) {
+            window.toastr?.error?.(err.message, 'CharGram');
+        } finally {
+            b.disabled = false; b.textContent = '✨ AI Bio & Note (Gemma 4)';
+        }
+    });
+    backdrop.querySelector('#crp-ep-save').addEventListener('click', async () => {
+        ig.profile.displayName = backdrop.querySelector('#crp-ep-name').value.trim() || ig.profile.displayName;
+        ig.profile.handle = backdrop.querySelector('#crp-ep-handle').value.trim().replace(/^@/, '') || ig.profile.handle;
+        ig.profile.statusNote = backdrop.querySelector('#crp-ep-note').value.trim();
+        ig.profile.statusUpdatedAt = Date.now();
+        ig.profile.bio = backdrop.querySelector('#crp-ep-bio').value.trim();
+        ig.profile.followers = Number(backdrop.querySelector('#crp-ep-followers').value) || 0;
+        ig.profile.following = Number(backdrop.querySelector('#crp-ep-following').value) || 0;
+        ig.profile.avatarRefId = chosenAvatar;
+        await saveIgData(ig);
+        backdrop.remove();
+        renderIgApp();
+    });
+}
 
-    // Persist last selection inside settings so auto-generation knows which refs to use
+// --- Post Card Component ---
+function buildPostCardElement(ig, post, onUpdate) {
+    const avatarSrc = resolveProfileAvatar(ig);
+    const el = document.createElement('div');
+    el.className = 'crp-ig-post';
+    const comments = Array.isArray(post.comments) ? post.comments : [];
+
+    el.innerHTML = `
+        <div class="crp-ig-post-hdr">
+            <div class="crp-ig-post-user" data-act="profile">
+                ${avatarHtml(avatarSrc, ig.profile.displayName, 'crp-ig-post-avatar')}
+                <div>
+                    <div class="crp-ig-post-handle">${escHtml(ig.profile.handle)}</div>
+                    ${post.location ? `<div class="crp-ig-post-loc">${escHtml(post.location)}</div>` : ''}
+                </div>
+            </div>
+            <div class="crp-row">
+                <button class="crp-ig-icon-btn" data-act="to-story" title="Copy to Story" style="font-size:14px;"><i class="fa-solid fa-circle-plus"></i></button>
+                <button class="crp-ig-icon-btn" data-act="delete" title="Delete Post" style="font-size:14px;"><i class="fa-solid fa-trash"></i></button>
+            </div>
+        </div>
+        <div class="crp-ig-post-media">
+            <img src="${post.dataUrl}" alt="post" />
+        </div>
+        <div class="crp-ig-post-actions">
+            <div class="crp-row">
+                <button class="crp-ig-icon-btn crp-ig-like ${post.liked ? 'liked' : ''}" data-act="like" title="Like">
+                    <i class="fa-${post.liked ? 'solid' : 'regular'} fa-heart"></i>
+                </button>
+                <button class="crp-ig-icon-btn" data-act="ai-comments" title="Generate AI Comments">
+                    <i class="fa-regular fa-comment"></i>
+                </button>
+                <button class="crp-ig-icon-btn" data-act="share-chat" title="Share to Chat">
+                    <i class="fa-regular fa-paper-plane"></i>
+                </button>
+            </div>
+            <a class="crp-ig-icon-btn" href="${post.dataUrl}" download="chargram_${post.id}.png" title="Download">
+                <i class="fa-solid fa-download" style="font-size:15px;"></i>
+            </a>
+        </div>
+        <div class="crp-ig-post-meta">
+            <div class="crp-ig-likes">${Number(post.likes) || 0} likes</div>
+            ${post.caption ? `<div class="crp-ig-caption"><b>${escHtml(ig.profile.handle)}</b>${escHtml(post.caption)}</div>` : ''}
+            <div class="crp-ig-comments">
+                ${comments.map((c) => `
+                    <div class="crp-ig-comment">
+                        <span><b>${escHtml(c.author)}</b>${escHtml(c.text)}</span>
+                        <button class="crp-ig-comment-del" data-cid="${escHtml(c.id)}" title="Delete">&times;</button>
+                    </div>
+                `).join('')}
+            </div>
+            <div class="crp-ig-time">${timeAgo(post.createdAt)}</div>
+            <div class="crp-ig-comment-form">
+                <input type="text" data-act="comment-input" placeholder="Add a comment..." />
+                <button type="button" class="crp-btn crp-btn-sm" data-act="comment-send">Post</button>
+            </div>
+        </div>
+    `;
+
+    el.querySelector('[data-act="profile"]')?.addEventListener('click', () => { state.activeTab = 'profile'; renderIgApp(); });
+    el.querySelector('[data-act="like"]')?.addEventListener('click', async () => {
+        post.liked = !post.liked;
+        post.likes = Math.max(0, (Number(post.likes) || 0) + (post.liked ? 1 : -1));
+        await saveIgData(ig);
+        onUpdate?.();
+    });
+    el.querySelector('[data-act="to-story"]')?.addEventListener('click', async () => {
+        ig.stories.unshift({ id: uid('story'), dataUrl: post.dataUrl, caption: post.caption, prompt: post.prompt, createdAt: Date.now() });
+        await saveIgData(ig);
+        window.toastr?.success?.('Added to active Story!', 'CharGram');
+        onUpdate?.();
+    });
+    el.querySelector('[data-act="delete"]')?.addEventListener('click', async () => {
+        ig.posts = ig.posts.filter((p) => p.id !== post.id);
+        await saveIgData(ig);
+        onUpdate?.();
+    });
+    el.querySelector('[data-act="share-chat"]')?.addEventListener('click', async () => {
+        await insertImageIntoChat(post.dataUrl, `[Shared IG Post — ${ig.profile.handle}: ${post.caption || ''}]`);
+        window.toastr?.success?.('Shared post to chat!', 'CharGram');
+    });
+    el.querySelector('[data-act="ai-comments"]')?.addEventListener('click', async (e) => {
+        const btn = e.currentTarget;
+        btn.style.opacity = '0.4';
+        try {
+            const newComments = await generateAiCommentsForPost(post, '');
+            post.comments = [...comments, ...newComments.map((c) => ({ id: uid('c'), author: c.author || 'friend', text: c.text, isUser: false, createdAt: Date.now() }))];
+            await saveIgData(ig);
+            onUpdate?.();
+        } catch (err) {
+            window.toastr?.error?.(err.message, 'CharGram');
+        } finally {
+            btn.style.opacity = '1';
+        }
+    });
+    el.querySelectorAll('.crp-ig-comment-del').forEach((b) => {
+        b.addEventListener('click', async () => {
+            const cid = b.dataset.cid;
+            post.comments = (post.comments || []).filter((c) => c.id !== cid);
+            await saveIgData(ig);
+            onUpdate?.();
+        });
+    });
+    const sendComment = async () => {
+        const inp = el.querySelector('[data-act="comment-input"]');
+        const txt = inp.value.trim();
+        if (!txt) return;
+        const ctx = getCtx();
+        post.comments = post.comments || [];
+        post.comments.push({ id: uid('c'), author: ctx?.name1 || 'you', text: txt, isUser: true, createdAt: Date.now() });
+        inp.value = '';
+        await saveIgData(ig);
+        onUpdate?.();
+        if (getSettings().autoReplyComments) {
+            try {
+                const replies = await generateAiCommentsForPost(post, txt);
+                if (replies.length) {
+                    post.comments.push({ id: uid('c'), author: ig.profile.handle, text: replies[0].text, isUser: false, createdAt: Date.now() });
+                    await saveIgData(ig);
+                    onUpdate?.();
+                }
+            } catch (_) {}
+        }
+    };
+    el.querySelector('[data-act="comment-send"]')?.addEventListener('click', sendComment);
+    el.querySelector('[data-act="comment-input"]')?.addEventListener('keydown', (e) => { if (e.key === 'Enter') sendComment(); });
+
+    return el;
+}
+
+// --- Full Instagram App Views ---
+async function openInstagramApp(initialTab) {
+    if (initialTab) state.activeTab = initialTab;
+    state.library = await dbLoadAllImages();
+    const settings = getSettings();
     if (!state.selectedIds.length && Array.isArray(settings.selectedIds) && settings.selectedIds.length) {
         state.selectedIds = settings.selectedIds.filter((id) => state.library.some((x) => x.id === id)).slice(0, MAX_REFS);
     }
 
-    function renderGallery() {
-        gallery.innerHTML = '';
-        settings.selectedIds = [...state.selectedIds];
-        saveSettings();
+    if (!document.getElementById('crp-ig-backdrop')) {
+        const bd = document.createElement('div');
+        bd.id = 'crp-ig-backdrop';
+        bd.innerHTML = `<div id="crp-ig-app"></div>`;
+        document.body.appendChild(bd);
+    }
+    await renderIgApp();
+}
+
+function closeInstagramApp() {
+    state.activePollAbort = true;
+    document.getElementById('crp-ig-backdrop')?.remove();
+}
+
+async function renderIgApp() {
+    const app = document.getElementById('crp-ig-app');
+    if (!app) return;
+
+    const settings = getSettings();
+    const ig = await loadIgData();
+    const avatarSrc = resolveProfileAvatar(ig);
+    const draftsCount = ig.drafts.length;
+
+    app.innerHTML = `
+        <div class="crp-ig-topbar">
+            <div class="crp-ig-wordmark"><i class="fa-brands fa-instagram"></i> CharGram</div>
+            <div class="crp-row">
+                <button class="crp-ig-icon-btn" id="crp-ig-top-create" title="Create Post / Story"><i class="fa-regular fa-square-plus"></i></button>
+                <button class="crp-ig-icon-btn" id="crp-ig-top-close" title="Close">&times;</button>
+            </div>
+        </div>
+        <div class="crp-ig-main" id="crp-ig-main"></div>
+        <div class="crp-ig-nav">
+            <button class="crp-ig-nav-btn ${state.activeTab === 'feed' ? 'active' : ''}" data-tab="feed">
+                <i class="fa-solid fa-house"></i><span>Feed</span>
+            </button>
+            <button class="crp-ig-nav-btn ${state.activeTab === 'studio' ? 'active' : ''}" data-tab="studio">
+                <i class="fa-solid fa-wand-magic-sparkles"></i><span>Studio</span>
+                ${draftsCount ? `<span class="crp-ig-dot">${draftsCount}</span>` : ''}
+            </button>
+            <button class="crp-ig-nav-btn ${state.activeTab === 'profile' ? 'active' : ''}" data-tab="profile">
+                <i class="fa-solid fa-user"></i><span>Profile</span>
+            </button>
+            <button class="crp-ig-nav-btn ${state.activeTab === 'settings' ? 'active' : ''}" data-tab="settings">
+                <i class="fa-solid fa-gear"></i><span>Settings</span>
+            </button>
+        </div>
+    `;
+
+    app.querySelector('#crp-ig-top-close').addEventListener('click', closeInstagramApp);
+    app.querySelector('#crp-ig-top-create').addEventListener('click', () => { state.activeTab = 'studio'; renderIgApp(); });
+    app.querySelectorAll('.crp-ig-nav-btn').forEach((b) => {
+        b.addEventListener('click', () => { state.activeTab = b.dataset.tab; renderIgApp(); });
+    });
+
+    const main = app.querySelector('#crp-ig-main');
+    if (state.activeTab === 'feed') renderFeedTab(main, ig, avatarSrc);
+    else if (state.activeTab === 'profile') renderProfileTab(main, ig, avatarSrc);
+    else if (state.activeTab === 'studio') renderStudioTab(main, ig, settings);
+    else renderSettingsTab(main, ig, settings);
+}
+
+function renderFeedTab(main, ig, avatarSrc) {
+    const tray = document.createElement('div');
+    tray.className = 'crp-ig-stories-tray';
+
+    const charStoryChip = document.createElement('div');
+    charStoryChip.className = 'crp-ig-story-chip';
+    charStoryChip.innerHTML = `
+        ${ig.profile.statusNote ? `<div class="crp-ig-note-pill">${escHtml(ig.profile.statusNote)}</div>` : ''}
+        <div class="crp-ig-avatar-ring ${ig.stories.length ? 'has-story' : ''}">
+            ${avatarHtml(avatarSrc, ig.profile.displayName, '')}
+            ${!ig.stories.length ? `<span class="crp-ig-story-plus">+</span>` : ''}
+        </div>
+        <div class="crp-ig-story-name">${escHtml(ig.profile.handle)}</div>
+    `;
+    charStoryChip.addEventListener('click', () => {
+        if (ig.stories.length) openStoryViewer(ig, 0);
+        else { state.activeTab = 'studio'; renderIgApp(); }
+    });
+    tray.appendChild(charStoryChip);
+
+    const newStoryChip = document.createElement('div');
+    newStoryChip.className = 'crp-ig-story-chip';
+    newStoryChip.innerHTML = `
+        <div class="crp-ig-avatar-ring" style="background:#1c1c1c;border:1px dashed #444;">
+            <i class="fa-solid fa-plus" style="font-size:20px;color:#0095f6;"></i>
+        </div>
+        <div class="crp-ig-story-name">New Post</div>
+    `;
+    newStoryChip.addEventListener('click', () => { state.activeTab = 'studio'; renderIgApp(); });
+    tray.appendChild(newStoryChip);
+
+    main.appendChild(tray);
+
+    if (!ig.posts.length) {
+        const empty = document.createElement('div');
+        empty.style.cssText = 'padding:44px 20px; text-align:center; color:#8e8e8e; display:flex; flex-direction:column; gap:12px; align-items:center;';
+        empty.innerHTML = `
+            <i class="fa-brands fa-instagram" style="font-size:44px; opacity:0.4;"></i>
+            <div style="font-size:14px;">No posts yet for <b>@${escHtml(ig.profile.handle)}</b>.</div>
+            <button class="crp-btn crp-btn-ig" id="crp-empty-create">Create First Post or Story</button>
+        `;
+        empty.querySelector('#crp-empty-create').addEventListener('click', () => { state.activeTab = 'studio'; renderIgApp(); });
+        main.appendChild(empty);
+        return;
+    }
+
+    ig.posts.forEach((post) => {
+        main.appendChild(buildPostCardElement(ig, post, () => renderIgApp()));
+    });
+}
+
+function renderProfileTab(main, ig, avatarSrc) {
+    const wrap = document.createElement('div');
+    wrap.className = 'crp-ig-profile-wrap';
+    wrap.innerHTML = `
+        <div class="crp-ig-profile-top">
+            <div class="crp-ig-profile-avatar-box" id="crp-pf-avatar">
+                <div class="crp-ig-avatar-ring ${ig.stories.length ? 'has-story' : ''}">
+                    ${avatarHtml(avatarSrc, ig.profile.displayName, '')}
+                </div>
+            </div>
+            <div class="crp-ig-stats">
+                <div class="crp-ig-stat"><b>${ig.posts.length}</b><span>Posts</span></div>
+                <div class="crp-ig-stat"><b>${Number(ig.profile.followers) || 0}</b><span>Followers</span></div>
+                <div class="crp-ig-stat"><b>${Number(ig.profile.following) || 0}</b><span>Following</span></div>
+            </div>
+        </div>
+        <div class="crp-ig-bio">
+            <div class="crp-ig-bio-name">${escHtml(ig.profile.displayName)}</div>
+            <div style="color:#8e8e8e;font-size:12px;">@${escHtml(ig.profile.handle)}</div>
+            <div style="margin-top:4px; white-space:pre-wrap;">${escHtml(ig.profile.bio || '')}</div>
+        </div>
+        <div class="crp-ig-note-card">
+            <div>
+                <div style="font-size:10px;color:#8e8e8e;text-transform:uppercase;margin-bottom:2px;">Status Note</div>
+                <div>${escHtml(ig.profile.statusNote || 'No status yet — tap refresh!')}</div>
+            </div>
+            <button class="crp-btn crp-btn-sm" id="crp-pf-refresh-note" title="Generate status note with Gemma 4">✨</button>
+        </div>
+        <div class="crp-row">
+            <button class="crp-btn" style="flex:1;" id="crp-pf-edit">Edit Profile</button>
+            <button class="crp-btn crp-btn-ig" style="flex:1;" id="crp-pf-new">Create Post / Story</button>
+        </div>
+        <div style="font-size:11px;color:#8e8e8e;border-top:1px solid #222;padding-top:10px;text-transform:uppercase;letter-spacing:0.6px;">
+            Posts Grid (${ig.posts.length}) · Stories (${ig.stories.length})
+        </div>
+        <div class="crp-ig-grid" id="crp-pf-grid"></div>
+    `;
+    main.appendChild(wrap);
+
+    wrap.querySelector('#crp-pf-avatar').addEventListener('click', () => {
+        if (ig.stories.length) openStoryViewer(ig, 0);
+        else openEditProfileModal(ig);
+    });
+    wrap.querySelector('#crp-pf-edit').addEventListener('click', () => openEditProfileModal(ig));
+    wrap.querySelector('#crp-pf-new').addEventListener('click', () => { state.activeTab = 'studio'; renderIgApp(); });
+    wrap.querySelector('#crp-pf-refresh-note').addEventListener('click', async (e) => {
+        const b = e.currentTarget;
+        b.disabled = true; b.textContent = '...';
+        try {
+            const note = await generateStatusNoteWithGemma();
+            ig.profile.statusNote = note;
+            ig.profile.statusUpdatedAt = Date.now();
+            await saveIgData(ig);
+            renderIgApp();
+        } catch (err) {
+            window.toastr?.error?.(err.message, 'CharGram');
+            b.disabled = false; b.textContent = '✨';
+        }
+    });
+
+    const grid = wrap.querySelector('#crp-pf-grid');
+    if (!ig.posts.length && !ig.stories.length) {
+        grid.innerHTML = `<div class="crp-empty">No posts or stories yet.</div>`;
+        return;
+    }
+    ig.posts.forEach((p) => {
+        const tile = document.createElement('div');
+        tile.className = 'crp-ig-grid-tile';
+        tile.innerHTML = `<img src="${p.dataUrl}" />`;
+        tile.addEventListener('click', () => openPostDetailModal(ig, p.id));
+        grid.appendChild(tile);
+    });
+    ig.stories.forEach((s, i) => {
+        const tile = document.createElement('div');
+        tile.className = 'crp-ig-grid-tile';
+        tile.innerHTML = `<img src="${s.dataUrl}" /><span class="crp-ig-grid-badge">Story</span>`;
+        tile.addEventListener('click', () => openStoryViewer(ig, i));
+        grid.appendChild(tile);
+    });
+}
+
+function renderStudioTab(main, ig, settings) {
+    const wrap = document.createElement('div');
+    wrap.className = 'crp-ig-studio';
+
+    wrap.innerHTML = `
+        <div class="crp-ig-card">
+            <div class="crp-ig-card-title">
+                <span>1. Reference Photos (pick 1–3)</span>
+                <div class="crp-row">
+                    <input type="file" id="crp-st-file" accept="image/*" multiple style="display:none;" />
+                    <button type="button" class="crp-btn crp-btn-sm" id="crp-st-add">+ Add</button>
+                </div>
+            </div>
+            <div class="crp-gallery" id="crp-st-gallery" style="max-height:170px;"></div>
+        </div>
+
+        <div class="crp-ig-card">
+            <div class="crp-ig-card-title">
+                <span>2. What is she posting? (Post / Story Studio)</span>
+                <button type="button" class="crp-btn crp-btn-sm" id="crp-st-ai-idea">✨ Gemma 4 Idea & Caption</button>
+            </div>
+            <textarea class="crp-textarea" id="crp-st-idea" placeholder="Describe the action, outfit, place, mood (leave blank to use the latest chat scene)...">${escHtml(state.studioIdea)}</textarea>
+            <div>
+                <span class="crp-label">Facial Expression (accurate expression lock)</span>
+                <div class="crp-chips" id="crp-st-expr-chips"></div>
+            </div>
+            <div>
+                <span class="crp-label">Format</span>
+                <div class="crp-seg" id="crp-st-fmt">
+                    <button type="button" class="crp-seg-btn ${settings.formatPreset === 'post' ? 'active' : ''}" data-fmt="post">Post 4:5</button>
+                    <button type="button" class="crp-seg-btn ${settings.formatPreset === 'square' ? 'active' : ''}" data-fmt="square">Square 1:1</button>
+                    <button type="button" class="crp-seg-btn ${settings.formatPreset === 'story' ? 'active' : ''}" data-fmt="story">Story 9:16</button>
+                </div>
+            </div>
+            <div class="crp-seg-2">
+                <button type="button" class="crp-seg-btn ${settings.genMode === 'new_scene' ? 'active' : ''}" id="crp-st-mode-scene" title="Best for changing pose, background, outfit & expression">New Scene (Free Pose)</button>
+                <button type="button" class="crp-seg-btn ${settings.genMode === 'edit' ? 'active' : ''}" id="crp-st-mode-edit" title="Pixel-locks the original photo framing">In-Place Edit</button>
+            </div>
+            <div class="crp-seg-2">
+                <button type="button" class="crp-seg-btn ${settings.qualityMode === 'turbo' ? 'active' : ''}" id="crp-st-q-turbo">Fast Turbo (8 step)</button>
+                <button type="button" class="crp-seg-btn ${settings.qualityMode === 'detail' ? 'active' : ''}" id="crp-st-q-detail">High Detail (20 step)</button>
+            </div>
+            <div class="crp-row">
+                <input class="crp-input" id="crp-st-caption" placeholder="Caption (editable before posting)..." value="${escHtml(state.studioCaption)}" style="flex:2;" />
+                <input class="crp-input" id="crp-st-loc" placeholder="Location" value="${escHtml(state.studioLocation)}" style="flex:1;min-width:110px;" />
+            </div>
+            <div class="crp-row">
+                <button type="button" class="crp-btn crp-btn-ig" id="crp-st-gen" style="flex:1;" ${state.isGenerating ? 'disabled' : ''}>
+                    ${state.isGenerating ? 'Generating...' : '✨ Generate Picture'}
+                </button>
+                ${state.isGenerating ? `<button type="button" class="crp-btn crp-btn-danger" id="crp-st-cancel">Cancel</button>` : ''}
+            </div>
+            <div class="crp-status ${state.studioStatus.cls}" id="crp-st-status">${escHtml(state.studioStatus.msg)}</div>
+        </div>
+
+        <div id="crp-st-preview-slot"></div>
+        <div id="crp-st-drafts-slot"></div>
+    `;
+    main.appendChild(wrap);
+
+    const setStatus = (msg, cls = '') => {
+        state.studioStatus = { msg, cls };
+        const el = wrap.querySelector('#crp-st-status');
+        if (el) { el.textContent = msg; el.className = `crp-status ${cls}`.trim(); }
+    };
+
+    // Gallery
+    const gal = wrap.querySelector('#crp-st-gallery');
+    const drawGal = () => {
+        gal.innerHTML = '';
         if (!state.library.length) {
-            gallery.innerHTML = `<div class="crp-empty">No saved reference images yet. Click <b>+ Add Images</b> above to add photos from your PC or phone.</div>`;
+            gal.innerHTML = `<div class="crp-empty">Tap <b>+ Add</b> to save reference photos permanently.</div>`;
             return;
         }
         state.library.forEach((item) => {
-            const selIdx = state.selectedIds.indexOf(item.id);
+            const idx = state.selectedIds.indexOf(item.id);
             const card = document.createElement('div');
-            card.className = `crp-thumb ${selIdx >= 0 ? 'selected' : ''}`;
-            const thumbSrc = state.editedDataUrls[item.id] || item.dataUrl;
+            card.className = `crp-thumb ${idx >= 0 ? 'selected' : ''}`;
             card.innerHTML = `
-                <img src="${thumbSrc}" alt="${item.name || 'ref'}" />
+                <img src="${state.editedDataUrls[item.id] || item.dataUrl}" />
+                ${idx >= 0 ? `<span class="crp-thumb-badge">${idx + 1}</span>` : ''}
                 <div class="crp-thumb-actions">
-                    <button type="button" class="crp-thumb-mini edit" title="Lasso / Crop / Resize">Edit</button>
-                    <button type="button" class="crp-thumb-mini del" title="Delete">&times;</button>
+                    <button type="button" class="crp-thumb-mini edit">Edit</button>
+                    <button type="button" class="crp-thumb-mini del">&times;</button>
                 </div>
             `;
-            card.addEventListener('click', async (e) => {
+            card.addEventListener('click', (e) => {
                 if (e.target.closest('.crp-thumb-mini')) return;
-                if (!normalizeBaseUrl(settings.comfyUrl)) {
-                    setStatus('Set your ComfyUI URL in Extensions → ComfyUI Ref Picker → Settings first.', 'err');
-                    return;
-                }
-                state.selectedIds = [item.id];
-                renderGallery();
-                cancelGenBtn.style.display = 'inline-flex';
-                previewEl.innerHTML = '';
-                try {
-                    setStatus('Asking chat LLM to write a fresh English prompt...');
-                    const aiPrompt = await generateDetailedPromptFromChat(setStatus);
-                    const { outDataUrl, uploadedNames } = await runGenerationPipeline(aiPrompt, (s) => setStatus(s));
-                    previewEl.innerHTML = `<img src="${outDataUrl}" alt="Generated result" />`;
-                    setStatus(`Done! Used ref: ${uploadedNames.join(', ')}`, 'ok');
-                } catch (err) {
-                    setStatus(String(err?.message || err), 'err');
-                } finally {
-                    cancelGenBtn.style.display = 'none';
-                }
+                const i = state.selectedIds.indexOf(item.id);
+                if (i >= 0) state.selectedIds.splice(i, 1);
+                else if (state.selectedIds.length < MAX_REFS) state.selectedIds.push(item.id);
+                else setStatus(`Max ${MAX_REFS} reference photos selected.`, 'err');
+                settings.selectedIds = [...state.selectedIds];
+                saveSettings();
+                drawGal();
             });
             card.querySelector('.edit').addEventListener('click', (e) => {
                 e.stopPropagation();
-                state.editingId = item.id;
-                const src = state.editedDataUrls[item.id] || item.dataUrl;
-                mountEditor(
-                    editorSlot,
-                    src,
-                    (newDataUrl) => {
-                        state.editedDataUrls[item.id] = newDataUrl;
-                        if (!state.selectedIds.includes(item.id) && state.selectedIds.length < MAX_REFS) {
-                            state.selectedIds.push(item.id);
-                        }
-                        editorSlot.innerHTML = '';
-                        state.editingId = null;
-                        setStatus('Saved lasso/crop/resize edit for this session!', 'ok');
-                        renderGallery();
-                    },
-                    () => {
-                        editorSlot.innerHTML = '';
-                        state.editingId = null;
-                    }
-                );
+                openEditorModal(item, () => drawGal());
             });
             card.querySelector('.del').addEventListener('click', async (e) => {
                 e.stopPropagation();
-                await dbDelete(item.id);
+                await dbDeleteImage(item.id);
                 state.library = state.library.filter((x) => x.id !== item.id);
                 state.selectedIds = state.selectedIds.filter((id) => id !== item.id);
                 delete state.editedDataUrls[item.id];
-                renderGallery();
+                settings.selectedIds = [...state.selectedIds];
+                saveSettings();
+                drawGal();
             });
-            gallery.appendChild(card);
+            gal.appendChild(card);
         });
-    }
+    };
+    drawGal();
 
-    renderGallery();
-
-    backdrop.querySelector('#crp-close-btn').addEventListener('click', () => {
-        state.activePollAbort = true;
-        backdrop.remove();
-    });
-    backdrop.addEventListener('click', (e) => {
-        if (e.target === backdrop) {
-            state.activePollAbort = true;
-            backdrop.remove();
-        }
-    });
-
-    backdrop.querySelector('#crp-add-btn').addEventListener('click', () => fileInput.click());
-    fileInput.addEventListener('change', async () => {
-        const files = Array.from(fileInput.files || []);
+    // Add images
+    const fileInp = wrap.querySelector('#crp-st-file');
+    wrap.querySelector('#crp-st-add').addEventListener('click', () => fileInp.click());
+    fileInp.addEventListener('change', async () => {
+        const files = Array.from(fileInp.files || []);
         for (const f of files) {
-            const dataUrl = await fileToDataUrl(f);
-            const rec = {
-                id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-                name: f.name,
-                dataUrl,
-                createdAt: Date.now(),
-            };
-            await dbPut(rec);
+            const rec = { id: uid('ref'), name: f.name, dataUrl: await fileToDataUrl(f), createdAt: Date.now() };
+            await dbPutImage(rec);
             state.library.unshift(rec);
             if (state.selectedIds.length < MAX_REFS) state.selectedIds.push(rec.id);
         }
-        fileInput.value = '';
-        renderGallery();
-        setStatus(`Added ${files.length} image(s) to your library.`, 'ok');
+        settings.selectedIds = [...state.selectedIds];
+        saveSettings();
+        fileInp.value = '';
+        drawGal();
+        setStatus(`Added ${files.length} photo(s) to your permanent library.`, 'ok');
     });
 
-    cancelGenBtn.addEventListener('click', () => {
-        state.activePollAbort = true;
-        setStatus('Cancelling...', '');
-    });
-}
-
-// --- Settings drawer & Wand button registration ---
-async function triggerInstantFromId(itemId, statusCb = () => {}) {
-    const settings = getSettings();
-    const baseUrl = normalizeBaseUrl(settings.comfyUrl);
-    if (!baseUrl) {
-        const msg = 'Set your ComfyUI URL inside Settings first.';
-        statusCb(msg, 'err');
-        window.toastr?.error?.(msg, 'ComfyUI Ref Picker');
-        return;
-    }
-    state.selectedIds = [itemId];
-    settings.selectedIds = [itemId];
-    saveSettings();
-
-    if (isAutoGenerating) return;
-    isAutoGenerating = true;
-    try {
-        statusCb('Creating detailed English prompt...', '');
-        window.toastr?.info?.('Creating prompt & generating image...', 'ComfyUI Ref Picker');
-        const aiPrompt = await generateDetailedPromptFromChat(statusCb);
-        const { outDataUrl, uploadedNames } = await runGenerationPipeline(aiPrompt, (s) => statusCb(s, ''));
-        statusCb(`Done! Used ref: ${uploadedNames.join(', ')}`, 'ok');
-        window.toastr?.success?.(`Image added to chat! (ref: ${uploadedNames[0] || 'ok'})`, 'ComfyUI Ref Picker');
-        return outDataUrl;
-    } catch (err) {
-        const em = String(err?.message || err);
-        statusCb(em, 'err');
-        window.toastr?.error?.(em, 'ComfyUI Ref Picker');
-    } finally {
-        isAutoGenerating = false;
-    }
-}
-
-async function renderDrawerGallery(wrap) {
-    const grid = wrap.querySelector('#crp-drawer-gallery');
-    const status = wrap.querySelector('#crp-drawer-status');
-    if (!grid) return;
-
-    state.library = await dbLoadAll();
-    const settings = getSettings();
-    const setStatus = (msg, cls = '') => {
-        if (!status) return;
-        status.textContent = msg;
-        status.className = `crp-status ${cls}`.trim();
-    };
-
-    grid.innerHTML = '';
-    if (!state.library.length) {
-        grid.innerHTML = `<div class="crp-empty">Tap <b>Settings → + Add Images</b> below to add your photos.</div>`;
-        return;
-    }
-
-    state.library.forEach((item) => {
-        const isSel = (settings.selectedIds || []).includes(item.id);
-        const card = document.createElement('div');
-        card.className = `crp-thumb ${isSel ? 'selected' : ''}`;
-        const src = state.editedDataUrls[item.id] || item.dataUrl;
-        card.innerHTML = `<img src="${src}" alt="${item.name || 'ref'}" />`;
-        card.addEventListener('click', async () => {
-            await triggerInstantFromId(item.id, setStatus);
-            renderDrawerGallery(wrap);
+    // Expression chips
+    const chipsBox = wrap.querySelector('#crp-st-expr-chips');
+    EXPRESSION_CHIPS.forEach((chip) => {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.className = `crp-chip ${state.studioExpression === chip.id ? 'active' : ''}`;
+        b.textContent = chip.label;
+        b.addEventListener('click', () => {
+            state.studioExpression = chip.id;
+            chipsBox.querySelectorAll('.crp-chip').forEach((x) => x.classList.remove('active'));
+            b.classList.add('active');
         });
-        grid.appendChild(card);
+        chipsBox.appendChild(b);
+    });
+
+    // Persist inputs
+    wrap.querySelector('#crp-st-idea').addEventListener('input', (e) => { state.studioIdea = e.target.value; });
+    wrap.querySelector('#crp-st-caption').addEventListener('input', (e) => { state.studioCaption = e.target.value; });
+    wrap.querySelector('#crp-st-loc').addEventListener('input', (e) => { state.studioLocation = e.target.value; });
+
+    wrap.querySelectorAll('[data-fmt]').forEach((b) => {
+        b.addEventListener('click', () => {
+            settings.formatPreset = b.dataset.fmt; saveSettings();
+            wrap.querySelectorAll('[data-fmt]').forEach((x) => x.classList.toggle('active', x === b));
+        });
+    });
+    wrap.querySelector('#crp-st-mode-scene').addEventListener('click', () => { settings.genMode = 'new_scene'; saveSettings(); renderIgApp(); });
+    wrap.querySelector('#crp-st-mode-edit').addEventListener('click', () => { settings.genMode = 'edit'; saveSettings(); renderIgApp(); });
+    wrap.querySelector('#crp-st-q-turbo').addEventListener('click', () => { settings.qualityMode = 'turbo'; saveSettings(); renderIgApp(); });
+    wrap.querySelector('#crp-st-q-detail').addEventListener('click', () => { settings.qualityMode = 'detail'; saveSettings(); renderIgApp(); });
+
+    // Gemma 4 Idea & Caption
+    wrap.querySelector('#crp-st-ai-idea').addEventListener('click', async (e) => {
+        const b = e.currentTarget;
+        b.disabled = true;
+        setStatus('Asking Gemma 4 for a fresh Post/Story idea & caption...');
+        try {
+            const bundle = await generatePostBundleWithGemma(state.studioIdea);
+            state.studioIdea = bundle.idea;
+            state.studioCaption = bundle.caption;
+            state.studioLocation = bundle.location;
+            if (bundle.format) settings.formatPreset = bundle.format;
+            if (bundle.expression) state.studioExpression = bundle.expression;
+            saveSettings();
+            setStatus(`Idea ready (${bundle.format.toUpperCase()})! Tap Generate Picture.`, 'ok');
+            renderIgApp();
+        } catch (err) {
+            setStatus(String(err?.message || err), 'err');
+        } finally {
+            b.disabled = false;
+        }
+    });
+
+    // Generate Picture -> creates a Draft Review Card (YOU decide Post / Story / Chat / Discard)
+    wrap.querySelector('#crp-st-cancel')?.addEventListener('click', () => { state.activePollAbort = true; });
+    wrap.querySelector('#crp-st-gen').addEventListener('click', async () => {
+        if (!state.selectedIds.length) {
+            setStatus('Select at least 1 reference photo first.', 'err');
+            return;
+        }
+        if (!normalizeBaseUrl(settings.comfyUrl)) {
+            setStatus('Set your ComfyUI URL in the Settings tab first.', 'err');
+            return;
+        }
+        state.isGenerating = true;
+        renderIgApp();
+        try {
+            setStatus('Writing precise English prompt (face & glasses locked, no age)...');
+            const prompt = await generateImagePrompt({
+                ideaText: state.studioIdea,
+                expression: state.studioExpression,
+                genMode: settings.genMode,
+                refCount: state.selectedIds.length,
+            });
+            state.studioLastPrompt = prompt;
+            const { outDataUrl, dims } = await executeComfyGeneration({
+                refIds: state.selectedIds,
+                promptText: prompt,
+                formatPreset: settings.formatPreset,
+                genMode: settings.genMode,
+                qualityMode: settings.qualityMode,
+                onStatus: (s) => setStatus(s),
+            });
+            const draft = {
+                id: uid('draft'),
+                dataUrl: outDataUrl,
+                caption: state.studioCaption,
+                location: state.studioLocation,
+                prompt,
+                format: settings.formatPreset,
+                createdAt: Date.now(),
+            };
+            ig.drafts.unshift(draft);
+            await saveIgData(ig);
+            state.studioPreview = draft;
+            setStatus(`Done (${dims.width}×${dims.height})! Choose Publish to Post, Story, Chat, or Keep as Draft.`, 'ok');
+        } catch (err) {
+            setStatus(String(err?.message || err), 'err');
+        } finally {
+            state.isGenerating = false;
+            renderIgApp();
+        }
+    });
+
+    // Latest Preview Review Card
+    const prevSlot = wrap.querySelector('#crp-st-preview-slot');
+    const previewDraft = state.studioPreview && ig.drafts.find((d) => d.id === state.studioPreview.id);
+    if (previewDraft) {
+        prevSlot.appendChild(buildDraftCardElement(ig, previewDraft, true));
+    }
+
+    // Saved Unpublished Drafts
+    const draftsSlot = wrap.querySelector('#crp-st-drafts-slot');
+    const others = ig.drafts.filter((d) => !previewDraft || d.id !== previewDraft.id);
+    if (others.length) {
+        const hdr = document.createElement('div');
+        hdr.style.cssText = 'font-size:12px;color:#a8a8a8;font-weight:600;margin-top:4px;';
+        hdr.textContent = `Unpublished Drafts (${others.length})`;
+        draftsSlot.appendChild(hdr);
+        others.forEach((d) => draftsSlot.appendChild(buildDraftCardElement(ig, d, false)));
+    }
+}
+
+function buildDraftCardElement(ig, draft, isLatest) {
+    const card = document.createElement('div');
+    card.className = 'crp-draft-card';
+    card.innerHTML = `
+        <div class="crp-row-between">
+            <span style="font-size:12px;font-weight:700;color:#fff;">${isLatest ? 'Generated Preview — Decide Where to Put It' : 'Saved Draft'}</span>
+            <span style="font-size:11px;color:#8e8e8e;">${timeAgo(draft.createdAt)}</span>
+        </div>
+        <img src="${draft.dataUrl}" alt="draft" />
+        <input class="crp-input" data-act="cap" placeholder="Caption..." value="${escHtml(draft.caption || '')}" />
+        <input class="crp-input" data-act="loc" placeholder="Location..." value="${escHtml(draft.location || '')}" />
+        <details>
+            <summary style="font-size:11px;color:#8e8e8e;cursor:pointer;">View exact ComfyUI prompt used</summary>
+            <div style="font-size:11px;color:#ccc;background:#0d0d0d;padding:8px;border-radius:6px;margin-top:4px;white-space:pre-wrap;">${escHtml(draft.prompt || '')}</div>
+        </details>
+        <div class="crp-row">
+            <button type="button" class="crp-btn crp-btn-primary crp-btn-sm" data-act="pub-post" style="flex:1;">Publish Post</button>
+            <button type="button" class="crp-btn crp-btn-ig crp-btn-sm" data-act="pub-story" style="flex:1;">Publish Story</button>
+        </div>
+        <div class="crp-row">
+            <button type="button" class="crp-btn crp-btn-sm" data-act="send-chat" style="flex:1;">Send to Chat</button>
+            <button type="button" class="crp-btn crp-btn-danger crp-btn-sm" data-act="discard">Discard</button>
+        </div>
+    `;
+    const syncMeta = () => {
+        draft.caption = card.querySelector('[data-act="cap"]').value.trim();
+        draft.location = card.querySelector('[data-act="loc"]').value.trim();
+    };
+    card.querySelector('[data-act="pub-post"]').addEventListener('click', async () => {
+        syncMeta();
+        ig.posts.unshift({
+            id: uid('post'),
+            dataUrl: draft.dataUrl,
+            caption: draft.caption,
+            location: draft.location,
+            prompt: draft.prompt,
+            likes: Math.floor(15 + Math.random() * 80),
+            liked: false,
+            createdAt: Date.now(),
+            comments: [],
+        });
+        ig.drafts = ig.drafts.filter((d) => d.id !== draft.id);
+        if (state.studioPreview?.id === draft.id) state.studioPreview = null;
+        await saveIgData(ig);
+        window.toastr?.success?.('Published to Instagram Feed!', 'CharGram');
+        state.activeTab = 'feed';
+        renderIgApp();
+    });
+    card.querySelector('[data-act="pub-story"]').addEventListener('click', async () => {
+        syncMeta();
+        ig.stories.unshift({ id: uid('story'), dataUrl: draft.dataUrl, caption: draft.caption, prompt: draft.prompt, createdAt: Date.now() });
+        ig.drafts = ig.drafts.filter((d) => d.id !== draft.id);
+        if (state.studioPreview?.id === draft.id) state.studioPreview = null;
+        await saveIgData(ig);
+        window.toastr?.success?.('Published to Stories!', 'CharGram');
+        state.activeTab = 'feed';
+        renderIgApp();
+    });
+    card.querySelector('[data-act="send-chat"]').addEventListener('click', async () => {
+        syncMeta();
+        await insertImageIntoChat(draft.dataUrl, draft.caption);
+        window.toastr?.success?.('Sent to chat!', 'CharGram');
+    });
+    card.querySelector('[data-act="discard"]').addEventListener('click', async () => {
+        ig.drafts = ig.drafts.filter((d) => d.id !== draft.id);
+        if (state.studioPreview?.id === draft.id) state.studioPreview = null;
+        await saveIgData(ig);
+        renderIgApp();
+    });
+    return card;
+}
+
+function renderSettingsTab(main, ig, settings) {
+    const wrap = document.createElement('div');
+    wrap.className = 'crp-ig-studio';
+    wrap.innerHTML = `
+        <div class="crp-ig-card">
+            <div class="crp-ig-card-title"><span>ComfyUI Connection</span></div>
+            <label class="crp-label">ComfyUI URL (Colab trycloudflare or local 127.0.0.1:8188)
+                <input class="crp-input" id="crp-ig-s-url" placeholder="https://your-tunnel.trycloudflare.com" value="${escHtml(settings.comfyUrl)}" />
+            </label>
+            <div class="crp-row">
+                <button type="button" class="crp-btn crp-btn-sm" id="crp-ig-s-test">Test Connection</button>
+                <span id="crp-ig-s-test-out" style="font-size:11px;color:#a8a8a8;"></span>
+            </div>
+            <div class="crp-row">
+                <label class="crp-label" style="flex:1;">Steps (Turbo)
+                    <input class="crp-input" id="crp-ig-s-steps" type="number" min="4" max="40" value="${Number(settings.steps) || 8}" />
+                </label>
+                <label class="crp-label" style="flex:1;">Resolution
+                    <input class="crp-input" id="crp-ig-s-res" type="number" min="512" max="1536" step="32" value="${Number(settings.resolution) || 1024}" />
+                </label>
+            </div>
+        </div>
+
+        <div class="crp-ig-card">
+            <div class="crp-ig-card-title"><span>Autonomous Instagram (While Chatting)</span></div>
+            <label class="crp-row" style="font-size:13px;cursor:pointer;">
+                <input type="checkbox" id="crp-ig-s-autopost" ${settings.autoPostEnabled ? 'checked' : ''} />
+                Let her create Stories / Posts automatically while chatting
+            </label>
+            <div class="crp-row">
+                <label class="crp-label" style="flex:1;">Frequency
+                    <select class="crp-select" id="crp-ig-s-every">
+                        <option value="2" ${settings.autoPostEvery == 2 ? 'selected' : ''}>Every 2 replies</option>
+                        <option value="4" ${settings.autoPostEvery == 4 ? 'selected' : ''}>Every 4 replies</option>
+                        <option value="6" ${settings.autoPostEvery == 6 ? 'selected' : ''}>Every 6 replies</option>
+                        <option value="10" ${settings.autoPostEvery == 10 ? 'selected' : ''}>Every 10 replies</option>
+                    </select>
+                </label>
+                <label class="crp-label" style="flex:1;">When generated
+                    <select class="crp-select" id="crp-ig-s-behav">
+                        <option value="draft" ${settings.autoPostBehavior === 'draft' ? 'selected' : ''}>Save as Draft (I approve)</option>
+                        <option value="publish_story" ${settings.autoPostBehavior === 'publish_story' ? 'selected' : ''}>Auto-publish to Story</option>
+                        <option value="publish_post" ${settings.autoPostBehavior === 'publish_post' ? 'selected' : ''}>Auto-publish to Posts</option>
+                    </select>
+                </label>
+            </div>
+            <label class="crp-row" style="font-size:13px;cursor:pointer;">
+                <input type="checkbox" id="crp-ig-s-autostatus" ${settings.autoStatusEnabled ? 'checked' : ''} />
+                Auto-update her Status Note bubble from chat mood
+            </label>
+            <label class="crp-row" style="font-size:13px;cursor:pointer;">
+                <input type="checkbox" id="crp-ig-s-autoreply" ${settings.autoReplyComments ? 'checked' : ''} />
+                She replies automatically when you comment on a post
+            </label>
+        </div>
+
+        <div class="crp-ig-card">
+            <div class="crp-ig-card-title"><span>Maintenance</span></div>
+            <div class="crp-row">
+                <button type="button" class="crp-btn crp-btn-sm" id="crp-ig-s-reset-edits">Reset Lasso/Crop Edits</button>
+                <button type="button" class="crp-btn crp-btn-danger crp-btn-sm" id="crp-ig-s-clear-drafts">Clear Drafts</button>
+                <button type="button" class="crp-btn crp-btn-danger crp-btn-sm" id="crp-ig-s-clear-all">Clear Posts & Stories</button>
+            </div>
+            <div style="font-size:11px;color:#8e8e8e;">Note: Clearing Posts/Stories never deletes your saved Reference Photo Library.</div>
+        </div>
+    `;
+    main.appendChild(wrap);
+
+    wrap.querySelector('#crp-ig-s-url').addEventListener('change', (e) => { settings.comfyUrl = normalizeBaseUrl(e.target.value); saveSettings(); });
+    wrap.querySelector('#crp-ig-s-steps').addEventListener('change', (e) => { settings.steps = Number(e.target.value) || 8; saveSettings(); });
+    wrap.querySelector('#crp-ig-s-res').addEventListener('change', (e) => { settings.resolution = Number(e.target.value) || 1024; saveSettings(); });
+    wrap.querySelector('#crp-ig-s-autopost').addEventListener('change', (e) => { settings.autoPostEnabled = e.target.checked; saveSettings(); });
+    wrap.querySelector('#crp-ig-s-every').addEventListener('change', (e) => { settings.autoPostEvery = Number(e.target.value) || 4; saveSettings(); });
+    wrap.querySelector('#crp-ig-s-behav').addEventListener('change', (e) => { settings.autoPostBehavior = e.target.value; saveSettings(); });
+    wrap.querySelector('#crp-ig-s-autostatus').addEventListener('change', (e) => { settings.autoStatusEnabled = e.target.checked; saveSettings(); });
+    wrap.querySelector('#crp-ig-s-autoreply').addEventListener('change', (e) => { settings.autoReplyComments = e.target.checked; saveSettings(); });
+
+    wrap.querySelector('#crp-ig-s-test').addEventListener('click', async () => {
+        const out = wrap.querySelector('#crp-ig-s-test-out');
+        out.textContent = 'Testing...'; out.style.color = '#a8a8a8';
+        try {
+            const info = await testComfyConnection(wrap.querySelector('#crp-ig-s-url').value);
+            out.textContent = `Connected: ${info}`; out.style.color = '#7ee2a8';
+        } catch (err) {
+            out.textContent = `Failed: ${err.message}`; out.style.color = '#ff8e99';
+        }
+    });
+    wrap.querySelector('#crp-ig-s-reset-edits').addEventListener('click', () => {
+        state.editedDataUrls = {};
+        state.activePollAbort = true;
+        state.isGenerating = false;
+        window.toastr?.success?.('Cleared cached lasso/crop edits.', 'CharGram');
+    });
+    wrap.querySelector('#crp-ig-s-clear-drafts').addEventListener('click', async () => {
+        ig.drafts = []; state.studioPreview = null; await saveIgData(ig);
+        window.toastr?.success?.('Cleared drafts.', 'CharGram');
+    });
+    wrap.querySelector('#crp-ig-s-clear-all').addEventListener('click', async () => {
+        ig.posts = []; ig.stories = []; await saveIgData(ig);
+        window.toastr?.success?.('Cleared posts and stories.', 'CharGram');
     });
 }
 
+// --- TauriTavern Extensions Drawer & Wand Menu ---
 function addExtensionSettingsPanel() {
     if (document.getElementById('crp-settings-container')) return;
     const target = document.getElementById('extensions_settings2') || document.getElementById('extensions_settings');
@@ -994,145 +2059,86 @@ function addExtensionSettingsPanel() {
     wrap.className = 'inline-drawer';
     wrap.innerHTML = `
         <div class="inline-drawer-toggle inline-drawer-header">
-            <b>ComfyUI Ref Picker</b>
+            <b>ComfyUI Ref Picker & IG</b>
             <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
         </div>
         <div class="inline-drawer-content">
             <div class="crp-settings-box">
-                <div class="crp-gallery" id="crp-drawer-gallery"></div>
-                <div class="crp-status" id="crp-drawer-status">Tap any image to generate immediately.</div>
-                <details style="margin-top:4px;">
-                    <summary style="cursor:pointer; font-size:12px; color:#a9b2c3;">Settings & Manage Images</summary>
-                    <div class="crp-settings-box" style="margin-top:6px;">
-                        <div class="crp-row">
-                            <input type="file" id="crp-drawer-file" accept="image/*" multiple style="display:none;" />
-                            <button type="button" class="menu_button" id="crp-drawer-add-btn">+ Add Images</button>
-                            <button type="button" class="menu_button" id="crp-open-picker-btn">Lasso / Crop / Edit</button>
-                            <button type="button" class="menu_button" id="crp-reset-refs-btn">Reset Ref / Edits</button>
-                        </div>
-                        <label class="crp-label">ComfyUI URL
-                            <input class="text_pole" id="crp-set-url" placeholder="https://your-tunnel.trycloudflare.com" value="${settings.comfyUrl}" />
-                        </label>
-                        <div class="crp-row">
-                            <label class="crp-label">Steps
-                                <input class="text_pole" id="crp-set-steps" type="number" min="4" max="40" value="${settings.steps}" style="width:80px;" />
-                            </label>
-                            <label class="crp-label">Resolution
-                                <input class="text_pole" id="crp-set-res" type="number" min="512" max="1536" step="64" value="${settings.resolution}" style="width:95px;" />
-                            </label>
-                        </div>
-                        <label class="crp-row" style="font-size:12px; cursor:pointer;">
-                            <input type="checkbox" id="crp-set-auto" ${settings.autoOnReply ? 'checked' : ''} />
-                            Auto-generate after every AI reply
-                        </label>
-                        <label class="crp-row" style="font-size:12px; cursor:pointer;">
-                            <input type="checkbox" id="crp-set-auto-expand" ${settings.autoExpandPrompt ? 'checked' : ''} />
-                            Write detailed English prompt via chat LLM
-                        </label>
-                    </div>
-                </details>
+                <button type="button" class="crp-btn crp-btn-ig" id="crp-drawer-open-ig" style="width:100%;">
+                    <i class="fa-brands fa-instagram"></i> Open Instagram (Feed, Profile & Stories)
+                </button>
+                <button type="button" class="crp-btn crp-btn-primary" id="crp-drawer-open-studio" style="width:100%;">
+                    <i class="fa-solid fa-wand-magic-sparkles"></i> Open Post & Story Studio
+                </button>
+                <div class="crp-status" id="crp-drawer-status">Mode: ${settings.genMode === 'edit' ? 'In-Place Edit' : 'New Scene (Free Pose)'} · ${settings.qualityMode === 'detail' ? 'High Detail' : 'Turbo 8-step'}</div>
+                <label class="crp-row" style="font-size:12px;cursor:pointer;">
+                    <input type="checkbox" id="crp-drawer-autopost" ${settings.autoPostEnabled ? 'checked' : ''} />
+                    Auto-create IG Story / Post while chatting
+                </label>
+                <label class="crp-row" style="font-size:12px;cursor:pointer;">
+                    <input type="checkbox" id="crp-drawer-autochat" ${settings.autoOnReply ? 'checked' : ''} />
+                    Auto-send image to chat after replies
+                </label>
             </div>
         </div>
     `;
     target.appendChild(wrap);
 
-    const drawerFile = wrap.querySelector('#crp-drawer-file');
-    wrap.querySelector('#crp-drawer-add-btn').addEventListener('click', () => drawerFile.click());
-    drawerFile.addEventListener('change', async () => {
-        const files = Array.from(drawerFile.files || []);
-        for (const f of files) {
-            const dataUrl = await fileToDataUrl(f);
-            const rec = {
-                id: `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-                name: f.name,
-                dataUrl,
-                createdAt: Date.now(),
-            };
-            await dbPut(rec);
-        }
-        drawerFile.value = '';
-        await renderDrawerGallery(wrap);
-    });
-
-    wrap.querySelector('#crp-open-picker-btn').addEventListener('click', openPickerModal);
-    wrap.querySelector('#crp-reset-refs-btn').addEventListener('click', () => {
-        state.selectedIds = [];
-        state.editedDataUrls = {};
-        state.activePollAbort = true;
-        isAutoGenerating = false;
-        settings.selectedIds = [];
-        saveSettings();
-        const st = wrap.querySelector('#crp-drawer-status');
-        if (st) {
-            st.textContent = 'Reset complete — cleared selected reference, cached lasso/crops, and any stuck job.';
-            st.className = 'crp-status ok';
-        }
-        renderDrawerGallery(wrap);
-    });
-    wrap.querySelector('#crp-set-url').addEventListener('change', (e) => {
-        settings.comfyUrl = normalizeBaseUrl(e.target.value);
-        saveSettings();
-    });
-    wrap.querySelector('#crp-set-steps').addEventListener('change', (e) => {
-        settings.steps = Number(e.target.value) || 8;
-        saveSettings();
-    });
-    wrap.querySelector('#crp-set-res').addEventListener('change', (e) => {
-        settings.resolution = Number(e.target.value) || 1024;
-        saveSettings();
-    });
-    wrap.querySelector('#crp-set-auto').addEventListener('change', (e) => {
-        settings.autoOnReply = e.target.checked;
-        saveSettings();
-    });
-    wrap.querySelector('#crp-set-auto-expand').addEventListener('change', (e) => {
-        settings.autoExpandPrompt = e.target.checked;
-        saveSettings();
-    });
-
-    renderDrawerGallery(wrap);
+    wrap.querySelector('#crp-drawer-open-ig').addEventListener('click', () => openInstagramApp('feed'));
+    wrap.querySelector('#crp-drawer-open-studio').addEventListener('click', () => openInstagramApp('studio'));
+    wrap.querySelector('#crp-drawer-autopost').addEventListener('change', (e) => { settings.autoPostEnabled = e.target.checked; saveSettings(); });
+    wrap.querySelector('#crp-drawer-autochat').addEventListener('change', (e) => { settings.autoOnReply = e.target.checked; saveSettings(); });
 }
 
-function addWandMenuButton() {
-    if (document.getElementById('crp-wand-btn')) return;
+function addWandMenuButtons() {
     const menu = document.getElementById('extensionsMenu');
     if (!menu) return;
-
-    const btn = document.createElement('div');
-    btn.id = 'crp-wand-btn';
-    btn.className = 'list-group-item flex-container flexGap5';
-    btn.innerHTML = `<i class="fa-solid fa-crop-simple"></i><span>Generate w/ Ref Picker</span>`;
-    btn.addEventListener('click', () => {
-        menu.style.display = 'none';
-        openPickerModal();
-    });
-    menu.appendChild(btn);
+    if (!document.getElementById('crp-wand-ig-btn')) {
+        const b1 = document.createElement('div');
+        b1.id = 'crp-wand-ig-btn';
+        b1.className = 'list-group-item flex-container flexGap5';
+        b1.innerHTML = `<i class="fa-brands fa-instagram"></i><span>Open Instagram (CharGram)</span>`;
+        b1.addEventListener('click', () => { menu.style.display = 'none'; openInstagramApp('feed'); });
+        menu.appendChild(b1);
+    }
+    if (!document.getElementById('crp-wand-btn')) {
+        const b2 = document.createElement('div');
+        b2.id = 'crp-wand-btn';
+        b2.className = 'list-group-item flex-container flexGap5';
+        b2.innerHTML = `<i class="fa-solid fa-wand-magic-sparkles"></i><span>IG Post / Story Studio</span>`;
+        b2.addEventListener('click', () => { menu.style.display = 'none'; openInstagramApp('studio'); });
+        menu.appendChild(b2);
+    }
 }
 
 function registerChatHook() {
     const ctx = getCtx();
-    if (!ctx?.eventSource || !ctx?.event_types) return;
-    if (registerChatHook._bound) return;
+    if (!ctx?.eventSource || !ctx?.event_types || registerChatHook._bound) return;
     const evt = ctx.event_types.CHARACTER_MESSAGE_RENDERED || ctx.event_types.MESSAGE_RECEIVED;
     if (evt) {
-        ctx.eventSource.on(evt, () => {
-            setTimeout(handleAutoReply, 400);
-        });
+        ctx.eventSource.on(evt, () => setTimeout(handleChatReplyHook, 500));
         registerChatHook._bound = true;
+    }
+    if (ctx.event_types.CHAT_CHANGED) {
+        ctx.eventSource.on(ctx.event_types.CHAT_CHANGED, () => {
+            state.igCache = null;
+            state.igCharId = null;
+            if (document.getElementById('crp-ig-backdrop')) renderIgApp();
+        });
     }
 }
 
 function init() {
     addExtensionSettingsPanel();
-    addWandMenuButton();
+    addWandMenuButtons();
     registerChatHook();
     const obs = new MutationObserver(() => {
         addExtensionSettingsPanel();
-        addWandMenuButton();
+        addWandMenuButtons();
         registerChatHook();
     });
     obs.observe(document.body, { childList: true, subtree: true });
-    console.log('[ComfyUI Ref Picker] Loaded v1.4.2.');
+    console.log('[CharGram / ComfyUI Ref Picker] Loaded v2.0.0.');
 }
 
 if (document.readyState === 'loading') {
